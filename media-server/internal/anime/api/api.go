@@ -56,6 +56,7 @@ type API struct {
 	follow   *follow.Service
 	ruleSync *rulesync.Syncer // 没开自动更新时为 nil
 
+	verification  verificationQueue
 	searchCache   *ttlCache[[]engine.Item]
 	chaptersCache *ttlCache[[]engine.Road]
 	sizeCache     *ttlCache[sizeResult]
@@ -74,7 +75,9 @@ func New(d Deps) *API {
 	// 规则每天从第三方镜像自动更新，网址由规则决定：抓页面同样挡掉本机/内网地址（跳转过去的也挡）
 	eng := &engine.Engine{BlockPrivate: !d.AllowPrivate, LookupIP: d.LookupIP}
 	eng.HTTP = &http.Client{Timeout: d.HTTP.Timeout, Transport: d.HTTP.Transport, Jar: jar, CheckRedirect: eng.CheckRedirect}
-	proxy := &hls.Proxy{HTTP: d.StreamHTTP, Signer: hls.NewSigner(), LookupIP: d.LookupIP, AllowPrivate: d.AllowPrivate}
+	stream := *d.StreamHTTP
+	stream.CheckRedirect = eng.CheckRedirect
+	proxy := &hls.Proxy{HTTP: &stream, Signer: hls.NewSigner(), LookupIP: d.LookupIP, AllowPrivate: d.AllowPrivate}
 	hub := sniff.NewHub()
 	maxMB := d.ImgCacheMB
 	if maxMB <= 0 {
@@ -135,6 +138,7 @@ func New(d Deps) *API {
 			Dir:       d.RulesDir,
 			StateFile: filepath.Join(d.CacheDir, "rulesync.json"),
 			Sources:   d.RuleSources,
+			LevelURLs: rulesync.DefaultLevelURLs,
 		})
 	}
 	return a
@@ -165,7 +169,9 @@ func (a *API) ResolveTarget(ctx context.Context, rule *rules.Rule, ep, ref strin
 
 // Fetch 按 t 的请求头（Referer/UA/Cookie）取 rawURL（视频、分段、密钥都走这里，内网地址照样挡掉）
 func (a *API) Fetch(ctx context.Context, t hls.Target, rawURL, rng string) (*http.Response, error) {
-	t.URL = rawURL
+	if t.URL != rawURL {
+		t = t.Child(rawURL)
+	}
 	return a.proxy.Open(ctx, http.MethodGet, t, rng)
 }
 
@@ -185,6 +191,8 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/anime/rules/sync", a.handleRuleSyncStatus)
 	mux.HandleFunc("POST /api/anime/rules/sync", a.handleRuleSyncNow)
 	mux.HandleFunc("GET /api/anime/source/search", a.handleSourceSearch)
+	mux.HandleFunc("GET /api/anime/source/verification", a.handleVerification)
+	mux.HandleFunc("POST /api/anime/source/verification", a.handleVerification)
 	mux.HandleFunc("GET /api/anime/source/chapters", a.handleSourceChapters)
 	mux.HandleFunc("GET /api/anime/resolve", a.handleResolve)
 	mux.Handle(hls.PathPrefix, a.proxy)

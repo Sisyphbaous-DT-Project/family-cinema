@@ -71,12 +71,44 @@ namespace FamilyCinema.Setup
             }
             throw new IOException(label + " 下载失败，请稍后点安装/修复重试。", last);
         }
-        private void Download(string url, string path, string label)
+        // 只从上游的 latest 清单选择稳定分支。镜像可传输 ZIP，不参与版本和摘要选择。
+        private const string FFmpegRelease = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/";
+        private static readonly Regex FFmpegPackage = new Regex(
+            @"^(?<hash>[a-fA-F0-9]{64})\s+\*?(?<name>ffmpeg-n(?<version>[0-9]+\.[0-9]+)-latest-win64-lgpl-shared-\k<version>\.zip)$");
+
+        internal static KeyValuePair<string, string> SelectFFmpeg(IEnumerable<string> lines)
+        {
+            Version best = null;
+            var selected = new KeyValuePair<string, string>();
+            foreach (string line in lines)
+            {
+                var match = FFmpegPackage.Match(line.Trim());
+                Version version;
+                if (!match.Success || !Version.TryParse(match.Groups["version"].Value, out version)) continue;
+                if (best != null && version <= best) continue;
+                best = version;
+                selected = new KeyValuePair<string, string>(match.Groups["name"].Value, match.Groups["hash"].Value);
+            }
+            if (best == null) throw new InvalidDataException("上游清单中没有可用的 Windows x64 LGPL 共享版。");
+            return selected;
+        }
+
+        public string GetLatestFFmpeg(string work, string cache)
+        {
+            var manifest = Path.Combine(work, "checksums.sha256");
+            Download(FFmpegRelease + "checksums.sha256", manifest, "FFmpeg 发布清单", 256 * 1024);
+            var package = SelectFFmpeg(File.ReadLines(manifest));
+            report("已选择声音与字幕工具 " + package.Key);
+            return Get(Github(FFmpegRelease + package.Key), package.Value, cache, "声音与字幕工具");
+        }
+
+        private void Download(string url, string path, string label, long maxBytes = long.MaxValue)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Timeout = 20000; request.ReadWriteTimeout = 30000;
             request.UserAgent = "FamilyCinema-Windows-Setup/1";
             request.KeepAlive = false;
+            request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             DownloadRouting.Configure(request, new Uri(url));
             using (cancel.Register(request.Abort))
@@ -91,7 +123,9 @@ namespace FamilyCinema.Setup
                 while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                 {
                     cancel.ThrowIfCancellationRequested();
-                    output.Write(buffer, 0, read); total += read;
+                    total += read;
+                    if (total > maxBytes) throw new InvalidDataException(label + " 超出预期大小。");
+                    output.Write(buffer, 0, read);
                     if ((DateTime.UtcNow - last).TotalSeconds >= 3)
                     {
                         report(label + " " + (total / 1048576) + " MB" + (response.ContentLength > 0 ? " / " + (response.ContentLength / 1048576) + " MB" : ""));

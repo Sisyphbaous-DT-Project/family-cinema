@@ -14,7 +14,7 @@ import (
 	"media-server/internal/anime/rules"
 )
 
-// ruleJSON 一条能用的 xpath 规则；extra 拼在最后（如 `,"api":"10"`，同名字段以后面的为准）
+// ruleJSON 一条能用的 xpath 规则；extra 拼在最后（如 `,"api":"11"`，同名字段以后面的为准）
 func ruleJSON(name, version, extra string) string {
 	return fmt.Sprintf(`{"api":"1","name":%q,"version":%q,"searchURL":"https://x.test/s?q=@keyword",`+
 		`"searchList":"//a","searchName":"//a","searchResult":"//a","chapterRoads":"//b","chapterResult":"//a"%s}`,
@@ -130,6 +130,24 @@ func version(set *rules.Set, name string) string {
 	return ""
 }
 
+func TestSyncManualLMM(t *testing.T) {
+	old := ruleJSON("LMM", "2.5", "")
+	manual := `,"baseURL":"https://www.lmm21.com","searchURL":"https://www.lmm21.com/vod/search.html?wd=@keyword","antiCrawlerConfig":{"enabled":true}`
+	set := mustSet(t, old)
+	src := mirror(t, indexJSON("LMM", "2.7"), map[string]string{"LMM.json": ruleJSON("LMM", "2.7", manual)})
+	s, dir := newSyncer(t, set, src)
+	st := s.Check(context.Background())
+	if !st.LastOK || version(set, "LMM") != "2.7" || !rules.Load(dir, nil).Get("LMM").Info().ManualSearch {
+		t.Fatalf("未从旧版换到手机验证版: %+v", st)
+	}
+	other := strings.ReplaceAll(manual, "www.lmm21.com", "example.org")
+	src = mirror(t, indexJSON("LMM", "2.8"), map[string]string{"LMM.json": ruleJSON("LMM", "2.8", other)})
+	st = newSyncerAt(t, dir, set, src).Check(context.Background())
+	if skip := findSkip(st, "LMM"); skip == nil || skip.Kind != "captcha" || version(set, "LMM") != "2.7" {
+		t.Fatalf("验证入口变更应保留旧版: %+v", st)
+	}
+}
+
 // 一个镜像最新、一个落后：取版本高的那份，落后的不能把本地降级；新站加上、两边都不列的站删掉；
 // 已有旧版时，要验证码的新版不再顶掉旧版（2026-11-03 起，原来是跟上游照换）；
 // TvTFun 的 *= 写法经兼容改写后能用；整套写进硬盘，重启后读回来一样
@@ -238,7 +256,7 @@ func TestSyncRejectsBadRuleFiles(t *testing.T) {
 	set := mustSet(t, ruleJSON("X", "1.0", ""), ruleJSON("Y", "1.0", ""), ruleJSON("Z", "1.0", ""))
 	m1 := mirror(t, indexJSON("X", "2.0", "Y", "2.0", "Z", "2.0", "../evil", "9.9"), map[string]string{
 		"X.json": ruleJSON("X", "1.9", ""), // 清单写 2.0，文件却是 1.9（镜像缓存没同步）
-		"Y.json": ruleJSON("Y", "2.0", `,"api":"10"`),
+		"Y.json": ruleJSON("Y", "2.0", fmt.Sprintf(`,"api":"%d"`, MaxAPILevel+1)),
 		"Z.json": ruleJSON("Other", "2.0", ""),
 	})
 	m2 := mirror(t, indexJSON("X", "2.0", "Y", "1.0", "Z", "1.0"), map[string]string{
@@ -258,6 +276,33 @@ func TestSyncRejectsBadRuleFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "evil.json")); err == nil {
 		t.Error("非法规则名不能写到规则目录外面")
+	}
+}
+
+// 远端等级只供提醒。镜像落后或等级文件暂时读不到，都不改变本地兼容边界。
+func TestLevelAndRuleUpdates(t *testing.T) {
+	files := map[string]string{
+		"current.json": ruleJSON("current", "1", fmt.Sprintf(`,"api":"%d"`, MaxAPILevel)),
+		"future.json":  ruleJSON("future", "2", fmt.Sprintf(`,"api":"%d"`, MaxAPILevel+1)),
+		"old":          "static const int apiLevel = 9;",
+		"new":          fmt.Sprintf("  static const int apiLevel = %d;", MaxAPILevel+1),
+		"bad":          "// static const int apiLevel = 99;",
+	}
+	srv := mirror(t, indexJSON("current", "1", "future", "2"), files)
+	set := mustSet(t, ruleJSON("future", "1", ""))
+	s, dir := newSyncer(t, set, srv)
+	s.o.LevelURLs = []string{srv.URL + "/new", srv.URL + "/old", srv.URL + "/bad"}
+	st := s.Check(context.Background())
+	sk := findSkip(st, "future")
+	if !st.LastOK || st.EngineAPI != MaxAPILevel || st.UpstreamAPI != MaxAPILevel+1 || st.LevelUnavailable ||
+		sk == nil || sk.RequiredAPI != MaxAPILevel+1 || sk.CurrentVersion != "1" || rules.Load(dir, nil).Get("current") == nil {
+		t.Fatalf("同步或等级判断异常: %+v", st)
+	}
+	s.o.LevelURLs = []string{srv.URL + "/bad"}
+	s = New(s.o)
+	retryStatus, retry := s.check(context.Background())
+	if retry || !retryStatus.LastOK || !retryStatus.LevelUnavailable || retryStatus.UpstreamAPI != st.UpstreamAPI || !retryStatus.LevelChecked.Equal(st.LevelChecked) {
+		t.Fatalf("等级查询失败不应覆盖上次结果或触发重试: %+v", retryStatus)
 	}
 }
 

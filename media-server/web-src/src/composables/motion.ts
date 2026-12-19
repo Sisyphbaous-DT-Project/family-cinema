@@ -138,6 +138,7 @@ export function installViewTransitions(router: Router) {
   // 等"这一次"换页真正落定（afterEach 对取消/失败的导航也会调用）
   let navWaiters: (() => void)[] = []
   let seq = 0
+  let clearFrame = () => {}
   router.afterEach(() => {
     const w = navWaiters
     navWaiters = []
@@ -150,16 +151,30 @@ export function installViewTransitions(router: Router) {
     const key = kind === 'forward' ? heroKeyOf(to) : kind === 'back' ? heroKeyOf(from) : ''
     const source = key ? pickSource(key, kind) : null
     const named: HTMLElement[] = []
-    const name = (el: HTMLElement) => {
+    // 连续跳转时先解除上一对元素的标记，旧动画的回调不能清掉新动画的样式。
+    clearFrame()
+    const mine = ++seq
+    const name = (el: HTMLElement, side: 'from' | 'to') => {
+      const style = getComputedStyle(el)
+      root.style.setProperty(`--vt-${side}-radius`, style.borderRadius)
+      root.style.setProperty(`--vt-${side}-shadow`, style.boxShadow)
       el.style.viewTransitionName = 'hero'
       named.push(el)
     }
-
-    const mine = ++seq
+    clearFrame = () => {
+      named.forEach((el) => el.style.removeProperty('view-transition-name'))
+      for (const side of ['from', 'to']) {
+        root.style.removeProperty(`--vt-${side}-radius`)
+        root.style.removeProperty(`--vt-${side}-shadow`)
+      }
+      delete root.dataset.vt
+      delete root.dataset.vtHero
+      clearFrame = () => {}
+    }
     return new Promise<void>((proceed) => {
       root.dataset.vt = kind
       if (source) {
-        name(source)
+        name(source, 'from')
         root.dataset.vtHero = key.split(':')[0]
         if (kind === 'forward') takeoff.set(key, new WeakRef(source))
       }
@@ -175,31 +190,28 @@ export function installViewTransitions(router: Router) {
           proceed()
           await landed
           await nextTick()
+          if (mine !== seq) return
           if (holds.length) await Promise.race([Promise.all(holds), sleep(HOLD_MAX)])
+          if (mine !== seq) return
           capturing = false
           await nextTick()
+          if (mine !== seq) return
           // 起飞的元素已经跟着旧页面下场了（KeepAlive 的会留着），摘掉名字，免得和落点重名
           source?.style.removeProperty('view-transition-name')
           const target = source ? pickTarget(key, kind) : null
           if (target) {
-            name(target)
             await imageReady(target)
+            if (mine === seq && target.isConnected) name(target, 'to')
           }
         })
       } catch {
         capturing = false
         proceed()
-        delete root.dataset.vt
-        delete root.dataset.vtHero
+        clearFrame()
         return
       }
       vt.finished.finally(() => {
-        named.forEach((el) => el.style.removeProperty('view-transition-name'))
-        // 动画期间又开始了下一次换页时，标记归下一次管
-        if (seq === mine) {
-          delete root.dataset.vt
-          delete root.dataset.vtHero
-        }
+        if (seq === mine) clearFrame()
       })
     })
   })

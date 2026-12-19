@@ -13,6 +13,27 @@ import (
 	"time"
 )
 
+func TestNestedPlaylistAdFilter(t *testing.T) {
+	// 上层分段指向另一份清单。只过滤已确认的插播，不能用父层地址去匹配展开后的分片。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/outer.m3u8":
+			fmt.Fprint(w, "#EXTM3U\n#EXTINF:1406,\ninner.m3u8\n#EXT-X-ENDLIST\n")
+		case "/inner.m3u8":
+			fmt.Fprint(w, "#EXTM3U\n#EXTINF:300,\nfirst.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:6,\nad1.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:1100,\nlast.ts\n#EXT-X-ENDLIST\n")
+		default:
+			t.Errorf("按码率估算无需取分段: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	for filter, want := range map[bool]float64{true: 1400, false: 1406} {
+		got, err := Measure(context.Background(), httpFetch(srv), srv.URL+"/outer.m3u8", "hls", filter, 1000)
+		if err != nil || got.Seconds != want {
+			t.Fatalf("过滤=%t，时长应为 %v，实际 %+v %v", filter, want, got, err)
+		}
+	}
+}
+
 func TestMeasure(t *testing.T) {
 	video := bytes.Repeat([]byte{1}, 123456)
 	mux := http.NewServeMux()

@@ -19,8 +19,8 @@ android {
         applicationId "com.family.cinema"
         minSdk 26
         targetSdk 34
-        versionCode 14
-        versionName "1.13"
+        versionCode 16
+        versionName "1.15"
     }
     signingConfigs {
         if (hasReleaseSigning) {
@@ -63,6 +63,8 @@ gradle.taskGraph.whenReady { graph ->
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'androidx.core:core-ktx:1.13.1'
+    // 解析助手的独立静音和文档起始脚本。
+    implementation 'androidx.webkit:webkit:1.11.0'
     // 本地 HTTP server：把已缓存的视频以支持 Range 的方式喂给 <video>，否则无法拖动进度条
     implementation 'org.nanohttpd:nanohttpd:2.3.1'
 }

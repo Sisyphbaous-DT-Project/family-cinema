@@ -58,6 +58,7 @@ export interface RuleInfo {
   name: string
   version: string
   unsupported?: string
+  manualSearch?: boolean
   adBlocker: boolean
 }
 
@@ -74,10 +75,15 @@ export interface RuleSkip {
   version: string // 上游的版本
   reason: string
   kind?: string // captcha 要验证码 / invalid 引擎暂未兼容 / engine 要更新盒子程序 / download 没下载下来 / mismatch 镜像给的文件不对
+  requiredApi?: number
   currentVersion?: string // 还在继续用的那一版；新站没有
 }
 
 export interface RuleSyncStatus {
+  engineApi?: number
+  upstreamApi?: number
+  levelChecked?: string
+  levelUnavailable?: boolean
   enabled: boolean
   running: boolean
   lastCheck?: string
@@ -92,6 +98,11 @@ export interface RuleSyncStatus {
   removed?: RuleChange[]
 }
 
+export interface Verification {
+  id: string
+  q: string
+}
+
 export interface SourceItem {
   name: string
   src: string
@@ -103,6 +114,7 @@ export interface Episode {
 }
 
 export interface Road {
+  id?: string
   name: string
   episodes: Episode[]
 }
@@ -111,6 +123,7 @@ export interface ResolveResult {
   status: 'ok' | 'need-worker' | 'fail'
   kind?: 'hls' | 'mp4'
   playUrl?: string
+  sizeBytes?: number
   via?: 'static' | 'sniff'
   reason?: string
 }

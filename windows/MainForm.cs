@@ -287,7 +287,10 @@ namespace FamilyCinema.Setup
         }
 
         private bool FFmpegAvailable()
-        { return !string.IsNullOrWhiteSpace(release.FFmpegUrl) && !string.IsNullOrWhiteSpace(release.FFmpegSha256); }
+        {
+            return release.FFmpegLatest ||
+                (!string.IsNullOrWhiteSpace(release.FFmpegUrl) && !string.IsNullOrWhiteSpace(release.FFmpegSha256));
+        }
 
         private string ResolveRoot(Dictionary<string, object> args)
         { return Path.GetFullPath(Argument(args, "root", currentRoot)); }

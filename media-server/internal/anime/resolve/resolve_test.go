@@ -306,6 +306,26 @@ func TestResolveFallsBackToPhoneRelay(t *testing.T) {
 	}
 }
 
+func TestResolvedFileSize(t *testing.T) {
+	r, _ := newResolver(newSite(t))
+	for _, tc := range []struct {
+		contentRange string
+		want         int64
+	}{{"bytes 0-11/12000000", 12000000}, {"bytes 0-11/*", 0}, {"", 0}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", tc.contentRange)
+			w.WriteHeader(http.StatusPartialContent)
+			io.WriteString(w, "....ftypisom")
+		}))
+		got := r.Resolve(context.Background(), &rules.Rule{Name: "test"}, srv.URL+"/ep.mp4", "")
+		srv.Close()
+		if got.Status != "ok" || got.SizeBytes != tc.want {
+			t.Fatalf("Content-Range %q，整文件字节数应为 %d，实际 %d，状态 %s", tc.contentRange, tc.want, got.SizeBytes, got.Status)
+		}
+	}
+}
+
 func TestProbeRangeFallback(t *testing.T) {
 	s := newSite(t)
 	r, _ := newResolver(s)
@@ -320,7 +340,7 @@ func TestProbeRangeFallback(t *testing.T) {
 		io.WriteString(w, "....ftypisom")
 	}))
 	defer mp4.Close()
-	if err := r.probeTarget(context.Background(), hls.Target{URL: mp4.URL + "/v.mp4"}, false); err != nil {
+	if _, err := r.probeTarget(context.Background(), hls.Target{URL: mp4.URL + "/v.mp4"}, false); err != nil {
 		t.Fatalf("Range 被拒后完整 GET 应成功: %v", err)
 	}
 	if len(ranges) != 2 || ranges[0] == "" || ranges[1] != "" {
@@ -333,7 +353,7 @@ func TestProbeRangeFallback(t *testing.T) {
 		io.WriteString(w, "#EXTM3U\n#EXT-X-ENDLIST\n")
 	}))
 	defer m3u8.Close()
-	if err := r.probeTarget(context.Background(), hls.Target{URL: m3u8.URL + "/v.m3u8"}, true); err != nil {
+	if _, err := r.probeTarget(context.Background(), hls.Target{URL: m3u8.URL + "/v.m3u8"}, true); err != nil {
 		t.Fatalf("m3u8 探测失败: %v", err)
 	}
 	if len(hlsRanges) != 1 || hlsRanges[0] != "" {
@@ -360,7 +380,7 @@ func TestProbeAddsOriginOn404(t *testing.T) {
 	}))
 	defer srv.Close()
 	target := hls.Target{URL: srv.URL + "/v.mp4", Referer: "https://site.test/play/1"}
-	if err := r.probeTarget(context.Background(), target, false); err != nil {
+	if _, err := r.probeTarget(context.Background(), target, false); err != nil {
 		t.Fatalf("缺少 Origin 被拒后应按播放页补 Origin: %v", err)
 	}
 	if calls != 3 {
@@ -383,7 +403,7 @@ func TestProbePreservesMissingReferer(t *testing.T) {
 	}))
 	defer srv.Close()
 	target := hls.Target{URL: srv.URL + "/v.mp4", FallbackReferer: "https://site.test/play"}
-	if err := r.probeTarget(context.Background(), target, false); err != nil {
+	if _, err := r.probeTarget(context.Background(), target, false); err != nil {
 		t.Fatalf("原请求没有 Referer/Origin 时应原样放行: %v", err)
 	}
 	if calls != 1 {
@@ -406,7 +426,7 @@ func TestProbeFallbackReferer(t *testing.T) {
 	}))
 	defer srv.Close()
 	target := hls.Target{URL: srv.URL + "/v.mp4", FallbackReferer: "https://site.test/play"}
-	if err := r.probeTarget(context.Background(), target, false); err != nil {
+	if _, err := r.probeTarget(context.Background(), target, false); err != nil {
 		t.Fatalf("原请求被拒后才应补播放页 Referer: %v", err)
 	}
 	if calls != 3 {

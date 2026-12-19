@@ -8,6 +8,40 @@ import (
 	"media-server/internal/anime/rules"
 )
 
+func TestRoadLabelsStayWithEpisodes(t *testing.T) {
+	r := &rules.Rule{Name: "AGE", ChapterRoads: "//div", ChapterResult: "//a"}
+	page := `<button data-bs-target="#b">非凡</button><button data-bs-target="#a"><span>VIP</span>西瓜</button>
+		<div id="a"><a href="/1">1</a></div><div id="b"><a href="/2">1</a></div>`
+	roads, err := ParseChapters(r, []byte(page), "", "https://example.org")
+	if err != nil || len(roads) != 2 || roads[0].Name != "西瓜" || roads[1].Name != "非凡" ||
+		roads[1].ID != "b" || roads[1].Episodes[0].URL != "https://example.org/2" {
+		t.Fatalf("应按面板匹配标签，保留集的原顺序: %+v %v", roads, err)
+	}
+
+	r.Name = "mgnacg"
+	r.ChapterRoads = "//ul"
+	page = `<div class="anthology-tab nav-swiper"><a class="swiper-slide"><i>*</i>云端线路<span>10</span></a></div>
+		<ul><li><a href="/2">第1话</a></li></ul>`
+	roads, err = ParseChapters(r, []byte(page), "", "https://example.org")
+	if err != nil || len(roads) != 1 || roads[0].Name != "云端线路" {
+		t.Fatalf("详情页标签不带播放页属性: %+v %v", roads, err)
+	}
+
+	r.Name = "blbl"
+	r.ChapterRoads = "//div"
+	const tab = `<span class="module-tab-item" data-dropdown-value="线路4"></span>`
+	const lists = `<div></div><div><a href="/3">1</a></div>`
+	for _, tc := range []struct{ tabs, want string }{
+		{tab + `<span class="module-tab-item" data-dropdown-value="囧动漫"></span>`, "囧动漫"},
+		{tab, "线路 1"},
+	} {
+		roads, err = ParseChapters(r, []byte(tc.tabs+lists), "", "https://example.org")
+		if err != nil || len(roads) != 1 || roads[0].Name != tc.want {
+			t.Fatalf("空线路或标签缺失时不能串号: %+v %v", roads, err)
+		}
+	}
+}
+
 const searchHTML = `<html><body>
 <ul class="list">
   <li><a class="t" href="/detail/1.html"> 孤独摇滚！ </a></li>

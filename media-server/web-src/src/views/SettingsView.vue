@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
+import { needsUpgrade, ruleSync } from '../composables/ruleNotice'
 import type { RuleChange, RuleInfo, RuleSkip, RuleSyncStatus } from '../api/types'
 import { SEED_PRESETS, themeState, type ThemeMode } from '../theme/theme'
 import { isRuleEnabled, setRuleEnabled } from '../composables/settings'
@@ -36,8 +37,13 @@ const REASON: Record<string, string> = { captcha: '需要验证码', 'api-mode':
 const disabledCount = computed(() => rules.value.filter((r) => !isRuleEnabled(r.name)).length)
 
 // ---- 播放源规则每天自动更新 ----
-const ruleSync = ref<RuleSyncStatus | null>(null)
 const ruleChecking = ref(false)
+const upgradeHint = computed(() => {
+  const st = ruleSync.value
+  if (!st || !needsUpgrade(st)) return ''
+  const n = (st.skipped ?? []).filter((s) => s.kind === 'engine').length
+  return n ? `有 ${n} 个片源需要升级盒子程序，详情见下方更新记录` : '上游引擎已升级，目前没有因此跳过的片源'
+})
 
 function whenText(iso?: string): string {
   const d = iso ? new Date(iso) : null
@@ -73,7 +79,7 @@ function skipText(s: RuleSkip): string {
     case 'invalid':
       return `${head} 的${s.reason}，${keep}。`
     case 'engine':
-      return `${head} 要更新盒子程序才能用，${keep}。`
+      return `${head} ${s.requiredApi ? '需要 API ' + s.requiredApi : '需要新版引擎'}，${keep}。`
     case 'download':
       return `${head} 这次没下载下来，${keep}，一小时后再试。`
     default:
@@ -103,7 +109,8 @@ function checkResultText(st: RuleSyncStatus): string {
   if (changed && skipped) return `规则更新好了：${changed}；另有 ${skipped}`
   if (changed) return '规则更新好了：' + changed
   if (skipped) return skipped
-  return '规则都是最新的'
+  if (needsUpgrade(st)) return '规则检查完成，发现新版片源引擎'
+  return st.levelUnavailable ? '规则检查完成，暂时查不到上游引擎等级' : '规则都是最新的'
 }
 
 async function checkRules() {
@@ -135,12 +142,13 @@ let ruleSyncTimer: ReturnType<typeof setTimeout> | undefined
 let alive = true
 function showRuleSync(st: RuleSyncStatus) {
   if (!alive) return
-  const wasRunning = ruleSync.value?.running
   ruleSync.value = st
-  clearTimeout(ruleSyncTimer)
-  if (st.running) ruleSyncTimer = setTimeout(pollRuleSync, 2000)
-  else if (wasRunning) reloadRules()
 }
+watch(ruleSync, (st, previous) => {
+  clearTimeout(ruleSyncTimer)
+  if (st?.running) ruleSyncTimer = setTimeout(pollRuleSync, 2000)
+  else if (!ruleChecking.value && (previous?.running || previous && st?.lastChanged !== previous.lastChanged)) reloadRules()
+})
 function pollRuleSync() {
   api.ruleSync().then(showRuleSync, () => {
     if (alive) ruleSyncTimer = setTimeout(pollRuleSync, 2000)
@@ -490,11 +498,26 @@ function toggleWorker(on: boolean) {
       <section>
         <h2 class="t-title-s sec">播放源</h2>
         <div class="card">
+          <div v-if="ruleSync?.engineApi" class="row">
+            <div class="grow">
+              <div class="t-body-l">片源引擎 API {{ ruleSync.engineApi }}</div>
+              <div class="t-body-s muted">
+                已加载 {{ rules.length }} 个片源
+                <template v-if="ruleSync.enabled && ruleSync.upstreamApi">
+                  · {{ ruleSync.levelUnavailable ? '上次查到' : '上游' }} API {{ ruleSync.upstreamApi }}
+                </template>
+              </div>
+              <div v-if="ruleSync.levelUnavailable" class="t-body-s muted">
+                暂时查不到上游等级<template v-if="ruleSync.levelChecked">，上次成功于 {{ whenText(ruleSync.levelChecked) }}</template>
+              </div>
+              <div v-if="upgradeHint" class="t-body-s upgrade">{{ upgradeHint }}</div>
+            </div>
+          </div>
           <div v-for="r in rules" :key="r.name" class="row">
             <div class="grow">
               <div class="t-body-l">{{ r.name }}</div>
               <div class="t-body-s muted">
-                v{{ r.version }}<template v-if="r.adBlocker"> · 自动去广告</template
+                v{{ r.version }}<template v-if="r.manualSearch"> · 搜索需手机手动验证</template><template v-if="r.adBlocker"> · 自动去广告</template
                 ><template v-if="r.unsupported"> · {{ REASON[r.unsupported] ?? r.unsupported }}</template>
               </div>
             </div>
@@ -642,6 +665,7 @@ button.row { width: 100%; }
 .row + .row { border-top: 1px solid var(--md-sys-color-surface-container-high); }
 .row.col { flex-direction: column; align-items: flex-start; gap: 12px; }
 .grow { flex: 1; min-width: 0; }
+.upgrade { margin-top: 4px; color: var(--md-sys-color-primary); font-weight: 600; }
 .link { color: inherit; }
 .chev { transform: rotate(-90deg); color: var(--md-sys-color-on-surface-variant); }
 .swatches { display: flex; gap: 12px; flex-wrap: wrap; }

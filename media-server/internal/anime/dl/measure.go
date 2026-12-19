@@ -57,15 +57,9 @@ func Measure(ctx context.Context, fetch Fetcher, u, kind string, adBlock bool, r
 		}
 		base, _ = url.Parse(sub)
 	}
-	segs, err := parseMedia(body, base)
+	segs, err := playableSegments(ctx, fetch, body, base, adBlock)
 	if err != nil {
 		return Size{}, err
-	}
-	if segs, err = expandNested(ctx, fetch, segs); err != nil {
-		return Size{}, err
-	}
-	if adBlock {
-		segs = filterAds(body, base, segs)
 	}
 	if len(segs) == 0 {
 		return Size{}, errors.New("播放清单里没有视频分段")

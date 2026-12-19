@@ -20,6 +20,7 @@ namespace FamilyCinema.Setup
         public string GoVersion { get; set; }
         public string GoSha256 { get; set; }
         public string PansouSha256 { get; set; }
+        public bool FFmpegLatest { get; set; }
         public string FFmpegUrl { get; set; }
         public string FFmpegSha256 { get; set; }
 

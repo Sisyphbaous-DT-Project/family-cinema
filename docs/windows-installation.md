@@ -10,6 +10,8 @@
 
 PanSou 网盘搜索默认勾选，可以取消。声音转换和字幕处理是可选功能：它会在验证输出成功后替换需要转换的原片，选择前应了解现有媒体处理行为。安装过程不下载影片。
 
+勾选声音与字幕工具后，安装或修复时会读取 [FFmpeg-Builds 的最新发布清单](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/latest)，自动选择版本号最高的 Windows x64 LGPL 共享版，并按上游摘要校验下载。日常启动服务和播放视频不会触发更新。下载失败时，升级会尝试保留原有工具，首次安装可稍后重新勾选补装。
+
 安卓 APK 由项目发布者提前编译并签名，与安装器放在同一 Release。安装器下载后核对校验值，并生成主服务的 App 版本信息。手机安装 APK 仍需要在系统界面确认。
 
 ## 目录与数据
@@ -52,6 +54,6 @@ Android 正式包使用固定发行签名；历史调试包无法直接覆盖为
 
 请先完成源码测试、网页构建、Windows 真正安装验证和 APK 签名验证，再发布同一个 Release。不要把本地配置、签名私钥或编译缓存作为发行附件上传。
 
-发布者先编译 APK、提交并推送源码，再下载该提交的源码 ZIP，以免安装器引用不存在的提交。使用 `scripts/package-windows-release.ps1`，通过 `-Tag`、`-SourceCommit`、`-SourceArchive`、`-Apk`、`-ApkVersionCode`、`-ApkVersionName`、`-OutputDirectory` 传入真实发行信息。脚本读取 `windows/component-versions.json` 中固定的可选组件版本，生成内嵌校验信息的 EXE、APK 元数据与 `SHA256SUMS.txt`。默认仅打包文件，不自动提交或发布。
+发布者先编译 APK、提交并推送源码，再下载该提交的源码 ZIP，以免安装器引用不存在的提交。使用 `scripts/package-windows-release.ps1`，通过 `-Tag`、`-SourceCommit`、`-SourceArchive`、`-Apk`、`-ApkVersionCode`、`-ApkVersionName`、`-OutputDirectory` 传入真实发行信息。脚本读取 `windows/component-versions.json` 中的盘搜校验值和 FFmpeg 更新策略，生成内嵌校验信息的 EXE、APK 元数据与 `SHA256SUMS.txt`。默认仅打包文件，不自动提交或发布。
 
 APK、EXE、`release-settings.json`、`app-version.json`、`SHA256SUMS.txt` 应一并上传至 `-Tag` 对应的同一个 Release。更新外部组件时，重新核实其上游版本、文件摘要与许可，再修改组件清单。

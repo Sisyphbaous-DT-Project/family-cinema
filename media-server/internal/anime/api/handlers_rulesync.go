@@ -11,7 +11,7 @@ import (
 // GET /api/anime/rules/sync  规则自动更新的情况（没开自动更新时 enabled=false）
 func (a *API) handleRuleSyncStatus(w http.ResponseWriter, r *http.Request) {
 	if a.ruleSync == nil {
-		writeJSON(w, rulesync.Status{})
+		writeJSON(w, rulesync.Status{EngineAPI: rulesync.MaxAPILevel})
 		return
 	}
 	writeJSON(w, a.ruleSync.Status())

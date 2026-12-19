@@ -3,7 +3,10 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { motionOK, springEase } from '../../composables/motion'
 import Icon from './Icon.vue'
+import { refreshRuleNotice, ruleNotice } from '../../composables/ruleNotice'
+import { pending, useVerificationNotice } from '../../composables/verification'
 
+useVerificationNotice()
 const props = defineProps<{ items: { path: string; label: string; icon: string }[] }>()
 const route = useRoute()
 const router = useRouter()
@@ -58,13 +61,20 @@ watch(() => route.path, () => nextTick(() => place(true)))
 let ro: ResizeObserver | undefined
 onMounted(() => {
   place(false)
+  refreshRuleNotice()
+  document.addEventListener('visibilitychange', refreshRuleNotice)
   // 手机竖横屏切换、底部栏 ↔ 侧边栏、字体加载完按钮变高时重新对位（不放动画）
   ro = new ResizeObserver(() => place(false))
   if (nav.value) ro.observe(nav.value)
   pills.value.forEach((p) => p.parentElement && ro?.observe(p.parentElement))
   document.fonts?.ready.then(() => place(false))
 })
-onBeforeUnmount(() => ro?.disconnect())
+const noticeTimer = window.setInterval(refreshRuleNotice, 5 * 60 * 1000)
+onBeforeUnmount(() => {
+  ro?.disconnect()
+  window.clearInterval(noticeTimer)
+  document.removeEventListener('visibilitychange', refreshRuleNotice)
+})
 </script>
 
 <template>
@@ -78,7 +88,11 @@ onBeforeUnmount(() => ro?.disconnect())
       type="button"
       @click="go(it.path)"
     >
-      <span ref="pills" v-ripple class="pill"><Icon :name="it.icon" :size="24" /></span>
+      <span ref="pills" v-ripple class="pill">
+        <Icon :name="it.icon" :size="24" />
+        <i v-if="it.path === '/discover' && pending.length" class="rule-dot" role="img" aria-label="LMM 待验证" />
+        <i v-if="it.path === '/settings' && ruleNotice" class="rule-dot" role="img" aria-label="片源引擎有更新" title="片源引擎有更新" />
+      </span>
       <span class="label t-label-m">{{ it.label }}</span>
     </button>
   </nav>
@@ -137,6 +151,15 @@ onBeforeUnmount(() => ro?.disconnect())
   height: 30px;
   border-radius: 12px;
   transition: color 200ms ease;
+}
+.rule-dot {
+  position: absolute;
+  top: 1px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--md-sys-color-error);
 }
 .item.active { color: var(--md-sys-color-on-surface); }
 .item.active .pill { color: var(--md-sys-color-on-secondary-container); }

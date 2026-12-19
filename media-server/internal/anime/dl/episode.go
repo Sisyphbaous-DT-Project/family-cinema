@@ -156,15 +156,9 @@ func hlsDownload(ctx context.Context, opt Options, body string) (func() error, e
 		}
 		base, _ = url.Parse(sub)
 	}
-	segs, err := parseMedia(body, base)
+	segs, err := playableSegments(ctx, opt.Fetch, body, base, opt.AdBlock)
 	if err != nil {
 		return nil, err
-	}
-	if segs, err = expandNested(ctx, opt.Fetch, segs); err != nil {
-		return nil, err
-	}
-	if opt.AdBlock {
-		segs = filterAds(body, base, segs)
 	}
 	if len(segs) == 0 {
 		return nil, errors.New("播放清单里没有可下载的视频分段")
@@ -236,8 +230,19 @@ func hlsDownload(ctx context.Context, opt Options, body string) (func() error, e
 	}, nil
 }
 
-// expandNested 有的源把真正的内容又套了一层 m3u8（分段地址本身是 .m3u8），展开一层
-func expandNested(ctx context.Context, fetch Fetcher, segs []Segment) ([]Segment, error) {
+// 播放、下载和估算对每层清单使用同一过滤规则。先过滤再展开子清单，避免用父层地址筛掉子层分片。
+// 依赖原始序号解密或字节偏移的清单由 FilterAds 原样保留。
+func playableSegments(ctx context.Context, fetch Fetcher, body string, base *url.URL, adBlock bool) ([]Segment, error) {
+	parse := func(text string, u *url.URL) ([]Segment, error) {
+		if adBlock {
+			text = string(hls.FilterAds([]byte(text)))
+		}
+		return parseMedia(text, u)
+	}
+	segs, err := parse(body, base)
+	if err != nil {
+		return nil, err
+	}
 	var out []Segment
 	for _, s := range segs {
 		u, err := url.Parse(s.URI)
@@ -249,33 +254,13 @@ func expandNested(ctx context.Context, fetch Fetcher, segs []Segment) ([]Segment
 		if err != nil {
 			return nil, err
 		}
-		inner, err := parseMedia(body, u)
+		inner, err := parse(body, u)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, inner...)
 	}
 	return out, nil
-}
-
-// filterAds 用播放代理同一套去广告逻辑（hls.FilterAds）过滤，只留下正片分段；
-// 按地址对回原来解析出的分段，保住每段的序号和密钥（解密要用）
-func filterAds(body string, base *url.URL, segs []Segment) []Segment {
-	kept, err := parseMedia(string(hls.FilterAds([]byte(body))), base)
-	if err != nil || len(kept) == 0 || len(kept) == len(segs) {
-		return segs
-	}
-	keep := make(map[string]bool, len(kept))
-	for _, s := range kept {
-		keep[s.URI] = true
-	}
-	var out []Segment
-	for _, s := range segs {
-		if keep[s.URI] {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 // fetchKeys 把用到的密钥都先下好（一般整集就一个）

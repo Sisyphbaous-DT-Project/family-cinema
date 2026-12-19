@@ -31,7 +31,8 @@ type Proxy struct {
 	// AllowPrivate 为 true 时跳过内网地址检查（仅测试用）
 	AllowPrivate bool
 
-	okHosts sync.Map // host -> 检查通过的有效期
+	playlists playlistStore
+	okHosts   sync.Map // host -> 检查通过的有效期
 }
 
 // URL 为目标生成走本代理的相对地址
@@ -74,11 +75,14 @@ var ErrBadTarget = errors.New("bad target")
 // 有 Relay 时，原地址仍先做公网检查，再把原始地址编码给手机代取；不能借代取绕过内网拦截。
 func (p *Proxy) Open(ctx context.Context, method string, t Target, rng string) (*http.Response, error) {
 	u, err := url.Parse(t.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, ErrBadTarget
 	}
 	if err := p.guard(ctx, u.Hostname()); err != nil {
 		return nil, err
+	}
+	if t.PlaylistID != 0 {
+		return p.playlists.response(ctx, method, t)
 	}
 	requestURL := t.URL
 	if t.Relay != "" {
@@ -142,6 +146,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := p.Open(r.Context(), r.Method, t, r.Header.Get("Range"))
 	switch {
+	case errors.Is(err, errExpiredPlaylist):
+		http.Error(w, err.Error(), http.StatusGone)
+		return
 	case errors.Is(err, errPrivate):
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
@@ -176,7 +183,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out := Rewrite(body, base, func(abs string) string {
-			return p.URL(Target{URL: abs, Referer: t.Referer, UA: t.UA, Cookie: t.Cookie, AdBlock: t.AdBlock, Relay: t.Relay, RelayToken: t.RelayToken, Headers: t.Headers, FallbackReferer: t.FallbackReferer})
+			return p.URL(t.Child(abs))
 		})
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")

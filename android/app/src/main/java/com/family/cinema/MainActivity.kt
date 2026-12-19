@@ -2,6 +2,7 @@ package com.family.cinema
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -24,6 +25,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: android.content.SharedPreferences
     private lateinit var proxyRouter: ProxyRouter
     private lateinit var appBridge: WebAppBridge
+    private var verification: LmmVerification? = null
     @Volatile private var bridgeClosed = false
     @Volatile private var online = false
     @Volatile private var serverAddr = ""
@@ -34,6 +36,8 @@ class MainActivity : AppCompatActivity() {
         private const val REQ_NOTIF = 1001
         const val EXTRA_ROUTE = "route"
     }
+
+    private var nightMode = Configuration.UI_MODE_NIGHT_UNDEFINED
 
     // 全屏视频（前端 requestFullscreen）用的覆盖层
     private var customView: View? = null
@@ -56,11 +60,17 @@ class MainActivity : AppCompatActivity() {
 
         webView = findViewById(R.id.webview)
         // 先按上次网页告诉我们的页面底色刷状态栏和 WebView 底色（网页加载出来前那一瞬间也不闪白）
-        if (prefs.contains("bar_color")) {
-            val c = prefs.getInt("bar_color", 0)
-            applySystemBars(c, prefs.getBoolean("bar_dark", false))
-            webView.setBackgroundColor(c)
+        nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val mode = runCatching { JSONObject(prefs.getString("theme_pref", "") ?: "").optString("mode") }.getOrNull()
+        val dark = when (mode) {
+            "dark" -> true
+            "light" -> false
+            else -> nightMode == Configuration.UI_MODE_NIGHT_YES
         }
+        val fallback = android.graphics.Color.parseColor(if (dark) "#121411" else "#f9faf4")
+        val background = if (prefs.getBoolean("bar_dark", false) == dark) prefs.getInt("bar_color", fallback) else fallback
+        applySystemBars(background, dark)
+        webView.setBackgroundColor(background)
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true                    // localStorage：观看进度记忆
@@ -131,6 +141,20 @@ class MainActivity : AppCompatActivity() {
             onSystemBars = { color, dark -> runOnUiThread { applySystemBars(color, dark) } },
             sniffWorker = sniffWorker,
             proxyRouter = proxyRouter,
+            onLmmSearch = { id, keyword ->
+                runOnUiThread {
+                    if (!bridgeClosed && !isFinishing && verification == null && hasWindowFocus() && customView == null) {
+                        verification = LmmVerification(this, keyword) { items ->
+                            verification = null
+                            if (!bridgeClosed) {
+                                val detail = JSONObject().put("id", id).put("result", items)
+                                webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('fc-lmm-result'," +
+                                    "{detail:JSON.parse(${JSONObject.quote(detail.toString())})}))", null)
+                            }
+                        }.also { it.show() }
+                    }
+                }
+            },
             onBgmResult = { id, result ->
                 runOnUiThread {
                     if (!bridgeClosed) {
@@ -206,6 +230,16 @@ class MainActivity : AppCompatActivity() {
                 putExtra("coverUrl", it.coverUrl); putExtra("category", it.category)
             }
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        }
+    }
+
+    // 不重建正在播放的 WebView。网页只在跟随系统时应用新外观。
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val next = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (nightMode != next && ::webView.isInitialized && !bridgeClosed) {
+            nightMode = next
+            webView.evaluateJavascript("window.dispatchEvent(new Event('fc-system-theme'))", null)
         }
     }
 
@@ -293,6 +327,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         bridgeClosed = true
+        verification?.dismiss()
         if (::appBridge.isInitialized) appBridge.close()
         // 解析助手由前台服务持有，界面销毁不影响它
         try { server.stop() } catch (e: Exception) {}

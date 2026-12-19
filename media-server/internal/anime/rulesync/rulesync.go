@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,8 +44,8 @@ var DefaultSources = []Source{
 }
 
 const (
-	// maxAPILevel 与 Kazumi 当前的 apiLevel 一致：规则要求更高，说明用了引擎还不认识的写法，先不换
-	maxAPILevel  = 9
+	// MaxAPILevel 是本地实现的兼容上限，远端等级只用于提醒。
+	MaxAPILevel  = 10
 	maxIndexSize = 1 << 20
 	maxRuleSize  = 512 << 10
 	retryAfter   = time.Hour // 这一轮没成功，一小时后再试
@@ -61,6 +62,7 @@ type Options struct {
 	Dir       string // 规则落盘目录，和启动时 rules.Load 读的是同一个
 	StateFile string // 同步状态存哪（给设置页看）
 	Sources   []Source
+	LevelURLs []string // Kazumi 引擎等级镜像，独立于站点规则清单
 	Now       func() time.Time
 	// Validate 新版换上之前的本地检查（不联网），为空用 engine.ValidateRule；
 	// 验证码、缺字段这些在它之前已经用 Rule.Unsupported 查过了
@@ -84,6 +86,7 @@ type Skip struct {
 	Kind string `json:"kind,omitempty"`
 	// CurrentVersion 还在继续用的那一版；新站没有旧版、这次也没启用时为空
 	CurrentVersion string `json:"currentVersion,omitempty"`
+	RequiredAPI    int    `json:"requiredApi,omitempty"`
 }
 
 // 候选规则没换成的几类原因（Skip.Kind）
@@ -99,6 +102,7 @@ const (
 // 同一个版本等多久都一样，不用一小时后重试，也不去落后的镜像找更旧的版本顶替
 type skipErr struct {
 	kind, reason string
+	requiredAPI  int
 	detail       string // 具体原因，只记日志
 	sure         bool
 }
@@ -126,14 +130,18 @@ type SourceStatus struct {
 
 // Status 给设置页看的同步情况
 type Status struct {
-	Enabled   bool           `json:"enabled"`
-	Running   bool           `json:"running"`
-	LastCheck time.Time      `json:"lastCheck,omitzero"`
-	LastOK    bool           `json:"lastOk"`
-	Error     string         `json:"error,omitempty"`
-	Note      string         `json:"note,omitempty"`
-	Sources   []SourceStatus `json:"sources,omitempty"`
-	Skipped   []Skip         `json:"skipped,omitempty"`
+	EngineAPI        int            `json:"engineApi"`
+	UpstreamAPI      int            `json:"upstreamApi,omitempty"`
+	LevelChecked     time.Time      `json:"levelChecked,omitzero"`
+	LevelUnavailable bool           `json:"levelUnavailable,omitempty"`
+	Enabled          bool           `json:"enabled"`
+	Running          bool           `json:"running"`
+	LastCheck        time.Time      `json:"lastCheck,omitzero"`
+	LastOK           bool           `json:"lastOk"`
+	Error            string         `json:"error,omitempty"`
+	Note             string         `json:"note,omitempty"`
+	Sources          []SourceStatus `json:"sources,omitempty"`
+	Skipped          []Skip         `json:"skipped,omitempty"`
 	// 最近一次真有变化的那一轮
 	LastChanged time.Time `json:"lastChanged,omitzero"`
 	Updated     []Change  `json:"updated,omitempty"`
@@ -165,6 +173,11 @@ func New(o Options) *Syncer {
 		_ = json.Unmarshal(b, &s.st)
 	}
 	s.st.Running = false
+	// 首次换引擎时，上一次的等级拦截已经不能说明当前兼容性，等本轮重新校验。
+	if s.st.EngineAPI != MaxAPILevel {
+		s.st.Skipped = slices.DeleteFunc(s.st.Skipped, func(sk Skip) bool { return sk.Kind == kindEngine })
+	}
+	s.st.EngineAPI = MaxAPILevel
 	return s
 }
 
@@ -219,12 +232,16 @@ func (s *Syncer) check(ctx context.Context) (Status, bool) {
 	s.mu.Lock()
 	s.st.Running = true
 	s.mu.Unlock()
+	level := make(chan int, 1)
+	go func() { level <- s.checkLevel(ctx) }()
 	res := s.runOnce(ctx)
+	res.upstreamAPI = <-level
 	s.finish(res)
 	return s.Status(), res.err != "" || res.retry
 }
 
 type result struct {
+	upstreamAPI             int
 	sources                 []SourceStatus
 	err, note               string
 	skipped                 []Skip
@@ -339,7 +356,7 @@ func (s *Syncer) runOnce(ctx context.Context) (res result) {
 		}
 		if got == nil {
 			if best != "" {
-				sk := Skip{Name: cands[0].name, Version: best, Reason: why.reason, Kind: why.kind}
+				sk := Skip{Name: cands[0].name, Version: best, Reason: why.reason, Kind: why.kind, RequiredAPI: why.requiredAPI}
 				keep := "这个站先不启用"
 				if local != nil {
 					sk.CurrentVersion = string(local.Version)
@@ -469,13 +486,13 @@ func (s *Syncer) fetchRule(ctx context.Context, c cand) (*rules.Rule, error) {
 	if !strings.EqualFold(r.Name, c.name) || !safeName.MatchString(r.Name) {
 		return nil, &skipErr{kind: kindMismatch, reason: fmt.Sprintf("%s 给的规则名字对不上（%s）", c.src.Name, r.Name)}
 	}
-	if cmp, ok := compareVersion(string(r.Version), c.version); !ok || cmp != 0 {
+	if !SameVersion(string(r.Version), c.version) {
 		return nil, &skipErr{kind: kindMismatch, reason: fmt.Sprintf("%s 清单写 %s，文件里却是 %s", c.src.Name, c.version, r.Version)}
 	}
 	// 往下的都是"文件没问题，就是这个版本本身用不了"
-	lv, ok := apiLevel(string(r.API))
-	if !ok || lv > maxAPILevel {
-		return nil, &skipErr{kind: kindEngine, reason: fmt.Sprintf("规则要求更新的引擎（api %s）", r.API), sure: true}
+	lv, ok := RequiredAPI(string(r.API))
+	if !ok || lv > MaxAPILevel {
+		return nil, &skipErr{kind: kindEngine, requiredAPI: lv, reason: fmt.Sprintf("规则要求更新的引擎（api %s）", r.API), sure: true}
 	}
 	switch why := r.Unsupported(); why {
 	case "":
@@ -525,6 +542,12 @@ func (s *Syncer) finish(res result) {
 	defer s.mu.Unlock()
 	s.st.Running = false
 	s.st.LastCheck = now
+	if len(s.o.LevelURLs) != 0 {
+		s.st.LevelUnavailable = res.upstreamAPI == 0
+		if res.upstreamAPI > 0 {
+			s.st.UpstreamAPI, s.st.LevelChecked = res.upstreamAPI, now
+		}
+	}
 	s.st.LastOK = res.err == ""
 	s.st.Error, s.st.Note = res.err, res.note
 	s.st.Sources, s.st.Skipped = res.sources, res.skipped

@@ -31,9 +31,16 @@ func (a *API) handleSourceSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"items": []engine.Item{}})
 		return
 	}
+	if rule.ManualSearch() {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	key := ruleKey(rule) + "|" + q
 	if items, ok := a.searchCache.get(key); ok {
 		writeJSON(w, map[string]any{"items": items})
+		return
+	}
+	if rule.ManualSearch() {
+		writeJSON(w, map[string]any{"items": []engine.Item{}, "manualSearch": true})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)

@@ -48,96 +48,85 @@ func Rewrite(body []byte, base *url.URL, wrap func(abs string) string) []byte {
 	return []byte(strings.Join(lines, "\n"))
 }
 
-// segment 媒体清单里的一个分片及其前面的标签行
-type segment struct {
-	lines []string // 含 #EXTINF 等标签行与最后的地址行
-	dur   float64
-	group int // 所属的"间断组"，每遇到一个 #EXT-X-DISCONTINUITY 加 1
-}
+// 有些站把片头、正片、片尾甚至普通切片都放在不同的间断组，组长不代表内容。
+// 只去除前后都有正片且能辨认的短插播。保留首尾、未知组和依赖连续序号或偏移量的清单。
+var adPath = regexp.MustCompile(`(?i)(?:^|/)(?:ads?|advert)(?:/|[-_.]|[0-9]+\.)`)
 
-// FilterAds 过滤媒体清单里的广告段。思路：广告通常被 #EXT-X-DISCONTINUITY 隔成独立的小段，
-// 时长最长的一组是正片；明显比正片短的组、首尾很短的组、不足 10 秒的组都当广告剔除。
-// 主清单（没有 #EXTINF）或没有间断分组的清单原样返回。
 func FilterAds(body []byte) []byte {
-	text := strings.ReplaceAll(string(body), "\r\n", "\n")
-	lines := strings.Split(text, "\n")
-
-	var header, tail []string
-	var segs []segment
-	var pending []string
-	group := 0
-	var curDur float64
-	inSegments := false
-	for _, line := range lines {
+	if !bytes.Contains(body, []byte("#EXT-X-DISCONTINUITY")) ||
+		!bytes.Contains(body, []byte("#EXT-X-ENDLIST")) ||
+		bytes.Contains(body, []byte("#EXT-X-KEY:")) || bytes.Contains(body, []byte("#EXT-X-BYTERANGE:")) ||
+		bytes.Contains(body, []byte("#EXT-X-MAP:")) {
+		return body
+	}
+	lines := strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n")
+	var out []string
+	start, kept := -1, 0
+	var elapsed, duration float64
+	var parts []float64
+	named := true
+	for i, line := range lines {
 		t := strings.TrimSpace(line)
 		switch {
-		case t == "":
-			continue
-		case t == "#EXT-X-DISCONTINUITY": // 注意不能前缀匹配，否则会误中 #EXT-X-DISCONTINUITY-SEQUENCE
-			group++
-			pending = append(pending, line)
-			inSegments = true
-		case strings.HasPrefix(t, "#EXTINF:"):
-			curDur = parseDur(t)
-			pending = append(pending, line)
-			inSegments = true
-		case t == "#EXT-X-ENDLIST":
-			tail = append(tail, line)
-		case strings.HasPrefix(t, "#"):
-			if inSegments {
-				pending = append(pending, line)
-			} else {
-				header = append(header, line)
+		case t == "#EXT-X-DISCONTINUITY":
+			if start >= 0 && duration > 0 && duration <= 30 && elapsed >= 60 && (named || knownBreak(parts, elapsed)) {
+				// 只有后面确实还有媒体才移除，后一个间断标记随正片保留。
+				if !hasMedia(lines[i+1:]) {
+					break
+				}
+				out = append(out, lines[kept:start]...)
+				kept = i
 			}
-		default: // 分片地址行
-			pending = append(pending, line)
-			segs = append(segs, segment{lines: pending, dur: curDur, group: group})
-			pending, curDur = nil, 0
+			elapsed += duration
+			start = i
+			parts = parts[:0]
+			duration = 0
+			named = true
+		case strings.HasPrefix(t, "#EXTINF:"):
+			dur := parseDur(t)
+			if !(dur > 0) {
+				return body
+			}
+			parts = append(parts, dur)
+			duration += dur
+		case t != "" && !strings.HasPrefix(t, "#"):
+			if len(parts) == 0 {
+				return body
+			}
+			if named {
+				u, err := url.Parse(t)
+				named = err == nil && adPath.MatchString(u.Path)
+			}
 		}
 	}
-	if len(segs) == 0 || group == 0 {
+	if kept == 0 {
 		return body
 	}
+	out = append(out, lines[kept:]...)
+	return []byte(strings.Join(out, "\n"))
+}
 
-	dur := map[int]float64{}
-	for _, s := range segs {
-		dur[s.group] += s.dur
-	}
-	var maxDur float64
-	minG, maxG := segs[0].group, segs[0].group
-	for g, d := range dur {
-		if d > maxDur {
-			maxDur = d
-		}
-		if g < minG {
-			minG = g
-		}
-		if g > maxG {
-			maxG = g
+func hasMedia(lines []string) bool {
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "#EXTINF:") {
+			return true
 		}
 	}
-	ads := map[int]bool{}
-	for g, d := range dur {
-		if d == maxDur {
-			continue
-		}
-		if d < maxDur*0.3 || d < 10 || ((g == minG || g == maxG) && d < 30) {
-			ads[g] = true
-		}
-	}
-	if len(ads) == 0 {
-		return body
-	}
+	return false
+}
 
-	out := append([]string{}, header...)
-	for _, s := range segs {
-		if !ads[s.group] {
-			out = append(out, s.lines...)
+// 多集实际清单在约五分钟处重复出现同一段 25.76 秒插播。
+// 位置、分片数、各片时长都要吻合；其他类似长度的正片不做猜测。
+func knownBreak(parts []float64, elapsed float64) bool {
+	if elapsed < 290 || elapsed > 320 || len(parts) != 7 || parts[6] != 1.76 {
+		return false
+	}
+	for _, part := range parts[:6] {
+		if part != 4 {
+			return false
 		}
 	}
-	out = append(out, pending...) // 末尾可能残留的标签
-	out = append(out, tail...)
-	return []byte(strings.Join(out, "\n") + "\n")
+	return true
 }
 
 func parseDur(extinf string) float64 {

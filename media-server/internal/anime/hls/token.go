@@ -14,11 +14,12 @@ import (
 
 // Target 令牌里封装的上游资源及其请求头
 type Target struct {
-	URL     string `json:"u"`
-	Referer string `json:"r,omitempty"`
-	UA      string `json:"a,omitempty"`
-	Cookie  string `json:"c,omitempty"`
-	AdBlock bool   `json:"b,omitempty"` // 对 m3u8 做广告段过滤
+	PlaylistID uint64 `json:"p,omitempty"` // 只指向盒子内存中的根清单，不把正文塞进播放地址
+	URL        string `json:"u"`
+	Referer    string `json:"r,omitempty"`
+	UA         string `json:"a,omitempty"`
+	Cookie     string `json:"c,omitempty"`
+	AdBlock    bool   `json:"b,omitempty"` // 对 m3u8 做广告段过滤
 	// Relay 是在线手机助手的代取地址；只有盒子直连失败时才由解析器填入
 	Relay           string            `json:"l,omitempty"`
 	RelayToken      string            `json:"t,omitempty"`

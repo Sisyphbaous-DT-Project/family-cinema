@@ -198,7 +198,9 @@ namespace FamilyCinema.Setup
         }
         private void PrepareFFmpeg(string stage, string cache, string work)
         {
-            string archive = downloads.Get(Downloads.Github(release.FFmpegUrl ?? ""), release.FFmpegSha256, cache, "声音与字幕工具");
+            string archive = release.FFmpegLatest
+                ? downloads.GetLatestFFmpeg(work, cache)
+                : downloads.Get(Downloads.Github(release.FFmpegUrl ?? ""), release.FFmpegSha256, cache, "声音与字幕工具");
             string directory = Path.Combine(work, "ffmpeg");
             downloads.Extract(archive, directory);
             foreach (string library in Directory.GetFiles(directory, "*.dll", SearchOption.AllDirectories))

@@ -1,6 +1,7 @@
 package hls
 
 import (
+	"context"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -8,7 +9,59 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestCapturedPlaylistIsolation(t *testing.T) {
+	var s playlistStore
+	const src = "https://media.example/playlist"
+	t1 := Target{URL: src, PlaylistID: s.put(src, "first")}
+	t2 := Target{URL: src, PlaylistID: s.put(src, "second")}
+	if body, ok := s.get(t1); !ok || body != "first" {
+		t.Fatal("相同地址的清单互相覆盖")
+	}
+	v := s.entries[t1.PlaylistID]
+	v.until = time.Now().Add(-time.Minute)
+	s.entries[t1.PlaylistID] = v
+	if _, ok := s.get(t1); ok {
+		t.Fatal("过期仍可读")
+	}
+	for range maxPlaylists {
+		s.put(src, "other")
+	}
+	if _, ok := s.get(t2); ok || len(s.entries) != maxPlaylists {
+		t.Fatal("没有淘汰最早的清单")
+	}
+	p := &Proxy{}
+	for _, body := range []string{"<html>", "#EXTM3U\n", "#EXTM3U\nhttp://127.0.0.1/a", "#EXTM3U\n" + strings.Repeat("A", maxPlaylistBody)} {
+		if _, err := p.Capture(context.Background(), Target{URL: src}, body); err == nil {
+			t.Fatal("应拒绝无效或非公网清单")
+		}
+	}
+}
+
+func TestCapturedMasterPlaylist(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/list/sub" || r.Header.Get("Range") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("子清单请求不符合约定: %s", r.URL.Path)
+		}
+		io.WriteString(w, "#EXTM3U\n#EXTINF:6,\npart.ts\n")
+	}))
+	defer srv.Close()
+	p := &Proxy{HTTP: srv.Client(), Signer: NewSigner(), AllowPrivate: true}
+	root, err := p.Capture(context.Background(), Target{URL: srv.URL + "/list/start", Cookie: "test=1"},
+		"#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=1000\r\nsub\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", p.URL(root), nil))
+	_, tok, ok := strings.Cut(strings.TrimSpace(rec.Body.String()), PathPrefix)
+	child, err := p.Signer.Verify(tok)
+	if !ok || err != nil || child.URL != srv.URL+"/list/sub" || child.PlaylistID != 0 || child.Cookie != "" {
+		t.Fatalf("子清单应单独取流: %+v %v", child, err)
+	}
+}
 
 func TestTokenRoundTripAndTamper(t *testing.T) {
 	s := NewSigner()
@@ -55,6 +108,30 @@ func TestRewrite(t *testing.T) {
 }
 
 func seg(group []string) string { return strings.Join(group, "\n") }
+
+func TestUnevenContentAndKnownBreak(t *testing.T) {
+	const split = "#EXT-X-DISCONTINUITY\n"
+	const middle = "#EXTINF:4,\nx.ts\n"
+	insert := strings.Repeat(middle, 6) + "#EXTINF:1.760,\ny.ts\n"
+	first := "#EXTM3U\n#EXTINF:303.96,\nopening.ts\n"
+	last := "#EXTINF:1115.92,\nmain.ts\n#EXT-X-ENDLIST\n"
+	body := first + split + insert + split + last
+	if got := string(FilterAds([]byte(body))); got != first+split+last {
+		t.Fatal("应只去掉插播，保留前五分钟和正片", got)
+	}
+	for _, original := range []string{
+		first + split + last, first + split + "#EXTINF:25.76,\nscene.ts\n" + split + last,
+		first + split + insert + "#EXT-X-ENDLIST\n",
+		first + split + "#EXTINF:8,\nhttps://ad.test/scene.ts?tag=/ad/\n" + split + last,
+		strings.Replace(body, "303.96", "100", 1),
+		strings.Replace(body, "opening.ts", "#EXT-X-BYTERANGE:500@0\nopening.ts", 1),
+		strings.Replace(body, "opening.ts", "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\nopening.ts", 1),
+	} {
+		if string(FilterAds([]byte(original))) != original {
+			t.Fatal("不能仅按时长删片，或破坏相对偏移与原始序号")
+		}
+	}
+}
 
 func TestFilterAds(t *testing.T) {
 	// 正片分前后两半（各 2 段 x600s），中间插了 2 段 x3s 的广告

@@ -32,6 +32,12 @@ func compareVersion(a, b string) (int, bool) {
 	return 0, true
 }
 
+// SameVersion 让开发端检查和同步器采用相同的点分版本比较。
+func SameVersion(a, b string) bool {
+	c, ok := compareVersion(a, b)
+	return ok && c == 0
+}
+
 func parseVersion(v string) ([]int, bool) {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -64,8 +70,8 @@ func newer(remote, local string) bool {
 	return true
 }
 
-// apiLevel 规则要求的引擎等级："api" 缺省按 1；写了却看不懂返回 ok=false
-func apiLevel(api string) (int, bool) {
+// RequiredAPI 规则要求的引擎等级："api" 缺省按 1；写了却看不懂返回 ok=false
+func RequiredAPI(api string) (int, bool) {
 	api = strings.TrimSpace(api)
 	if api == "" {
 		return 1, true

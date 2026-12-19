@@ -19,6 +19,23 @@ internal static class DownloadsTest
         Directory.CreateDirectory(root);
         try
         {
+            string digest = new string('a', 64);
+            string current = "ffmpeg-n10.0-latest-win64-lgpl-shared-10.0.zip";
+            var selected = Downloads.SelectFFmpeg(new[] {
+                digest + "  ffmpeg-master-latest-win64-lgpl-shared.zip",
+                digest + "  " + current,
+                digest + "  ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip",
+                digest + "  ffmpeg-n11.0-latest-win64-gpl-shared-11.0.zip",
+                digest + "  ffmpeg-n11.0-latest-win64-lgpl-shared-10.0.zip",
+                digest + "  ../ffmpeg-n11.0-latest-win64-lgpl-shared-11.0.zip"
+            });
+            Require(selected.Key == current && selected.Value == digest, "unexpected FFmpeg build");
+            bool missing = false;
+            try { Downloads.SelectFFmpeg(new[] { "invalid  " + current }); }
+            catch (InvalidDataException) { missing = true; }
+            Require(missing, "missing digest should reject the package");
+            Console.WriteLine("PASS latest stable Windows LGPL shared FFmpeg selection");
+
             byte[] archive = CreateArchive();
             string expected = Hash(archive);
             using (var fixture = new Fixture(archive))

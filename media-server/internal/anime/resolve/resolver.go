@@ -22,11 +22,12 @@ import (
 
 // Result 解析结果（直接序列化给前端）
 type Result struct {
-	Status  string `json:"status"` // ok | need-worker | fail
-	Kind    string `json:"kind,omitempty"`
-	PlayURL string `json:"playUrl,omitempty"` // 走盒子播放代理的相对地址
-	Via     string `json:"via,omitempty"`     // static | sniff
-	Reason  string `json:"reason,omitempty"`
+	Status    string `json:"status"` // ok | need-worker | fail
+	Kind      string `json:"kind,omitempty"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"` // MP4 探测时已知的整文件字节数
+	PlayURL   string `json:"playUrl,omitempty"`   // 走盒子播放代理的相对地址
+	Via       string `json:"via,omitempty"`       // static | sniff
+	Reason    string `json:"reason,omitempty"`
 }
 
 const (
@@ -37,10 +38,11 @@ const (
 )
 
 type cached struct {
-	target hls.Target
-	kind   string
-	via    string
-	exp    time.Time
+	sizeBytes int64
+	target    hls.Target
+	kind      string
+	via       string
+	exp       time.Time
 }
 
 // Resolver 解析某一集的视频地址
@@ -58,7 +60,7 @@ func New(e *engine.Engine, p *hls.Proxy, h *sniff.Hub) *Resolver {
 }
 
 func (r *Resolver) okResult(c cached) Result {
-	return Result{Status: "ok", Kind: c.kind, Via: c.via, PlayURL: r.Proxy.URL(c.target)}
+	return Result{Status: "ok", Kind: c.kind, Via: c.via, SizeBytes: c.sizeBytes, PlayURL: r.Proxy.URL(c.target)}
 }
 
 // ErrNeedWorker 这个站要手机 App（解析助手）帮忙，但现在没有在线的手机
@@ -86,7 +88,7 @@ func (r *Resolver) ResolveTarget(ctx context.Context, rule *rules.Rule, epURL, r
 func (r *Resolver) resolve(ctx context.Context, rule *rules.Rule, epURL, referer string) (cached, error) {
 	key := rule.Name + "@" + string(rule.Version) + "|" + epURL // 带版本：规则升级后不用旧版解析的结果
 	r.mu.Lock()
-	if c, ok := r.cache[key]; ok && time.Now().Before(c.exp) {
+	if c, ok := r.cache[key]; ok && time.Now().Before(c.exp) && r.Proxy.Available(c.target) {
 		r.mu.Unlock()
 		return c, nil
 	}
@@ -96,7 +98,7 @@ func (r *Resolver) resolve(ctx context.Context, rule *rules.Rule, epURL, referer
 	if f := r.static(ctx, rule, epURL, referer); f != nil {
 		c = cached{
 			target: hls.Target{URL: f.URL, Referer: f.Referer, UA: rule.UserAgent, AdBlock: rule.AdBlocker},
-			kind:   Kind(f.URL), via: "static",
+			kind:   Kind(f.URL), via: "static", sizeBytes: f.sizeBytes,
 		}
 	} else {
 		res, err := r.Hub.Sniff(ctx, sniff.Request{
@@ -141,7 +143,7 @@ const maxSniffTry = 4
 
 // pickSniffed 先试盒子直连；全部失败才用手机代取，代取也要实际探测成功才返回。
 func (r *Resolver) pickSniffed(ctx context.Context, rule *rules.Rule, epURL string, res sniff.Result) (cached, error) {
-	cands := append([]sniff.Candidate{{URL: res.URL, Kind: res.Kind, Headers: res.Headers}}, res.Alts...)
+	cands := append([]sniff.Candidate{{URL: res.URL, Kind: res.Kind, Headers: res.Headers, Method: res.Method, Playlist: res.Playlist}}, res.Alts...)
 	if len(cands) > maxSniffTry {
 		cands = cands[:maxSniffTry]
 	}
@@ -159,12 +161,26 @@ func (r *Resolver) pickSniffed(ctx context.Context, rule *rules.Rule, epURL stri
 		}
 		return hls.Target{URL: cd.URL, Referer: ref, FallbackReferer: epURL, UA: ua, Cookie: cookie, AdBlock: rule.AdBlocker, Headers: cd.Headers}, kind
 	}
+	probe := func(cd sniff.Candidate, t hls.Target, kind, via string) (cached, error) {
+		c := cached{target: t, kind: kind, via: via}
+		var err error
+		nonGET := cd.Method != "" && !strings.EqualFold(cd.Method, http.MethodGet)
+		if !nonGET && cd.Playlist == "" {
+			c.sizeBytes, err = r.probeTarget(ctx, t, kind == "hls")
+			return c, err
+		}
+		if !nonGET || kind != "hls" || cd.Playlist == "" {
+			return cached{}, errors.New("手机返回的播放清单类型不匹配")
+		}
+		c.target, err = r.Proxy.Capture(ctx, t, cd.Playlist)
+		return c, err
+	}
 	var firstErr error
 	for _, cd := range cands {
 		t, kind := targetOf(cd)
-		err := r.probeTarget(ctx, t, kind == "hls")
+		c, err := probe(cd, t, kind, "sniff")
 		if err == nil {
-			return cached{target: t, kind: kind, via: "sniff"}, nil
+			return c, nil
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -175,21 +191,26 @@ func (r *Resolver) pickSniffed(ctx context.Context, rule *rules.Rule, epURL stri
 		for _, cd := range cands {
 			t, kind := targetOf(cd)
 			t.Relay, t.RelayToken = relay, res.RelayToken
-			if err := r.probeTarget(ctx, t, kind == "hls"); err == nil {
-				return cached{target: t, kind: kind, via: "sniff-relay"}, nil
+			if c, err := probe(cd, t, kind, "sniff-relay"); err == nil {
+				return c, nil
 			}
 		}
 	}
 	return cached{}, firstErr
 }
 
-type found struct{ URL, Referer string }
+type found struct {
+	URL, Referer string
+	sizeBytes    int64
+}
 
 // static 静态解析：读播放页（必要时跟进 iframe）找候选地址，探测可用才算成功
 func (r *Resolver) static(ctx context.Context, rule *rules.Rule, epURL, referer string) *found {
 	// 接口模式的规则可能直接给出视频地址（如 giriGiriLove 的 .m3u8），能播就不用再当网页翻
-	if IsDirectMedia(epURL) && r.probe(ctx, rule, epURL, referer) {
-		return &found{URL: epURL, Referer: referer}
+	if IsDirectMedia(epURL) {
+		if f := r.probe(ctx, rule, epURL, referer); f != nil {
+			return f
+		}
 	}
 	type page struct {
 		url, ref string
@@ -213,8 +234,8 @@ func (r *Resolver) static(ctx context.Context, rule *rules.Rule, epURL, referer 
 			if i >= maxProbe {
 				break
 			}
-			if r.probe(ctx, rule, c, pg.FinalURL) {
-				return &found{URL: c, Referer: pg.FinalURL}
+			if f := r.probe(ctx, rule, c, pg.FinalURL); f != nil {
+				return f
 			}
 		}
 		if p.depth < maxIframeDeep {
@@ -227,8 +248,12 @@ func (r *Resolver) static(ctx context.Context, rule *rules.Rule, epURL, referer 
 }
 
 // probe 请求候选地址的前 1KB，确认真的是可播放的媒体（401/403 或返回网页都算失败）
-func (r *Resolver) probe(ctx context.Context, rule *rules.Rule, u, referer string) bool {
-	return r.probeTarget(ctx, hls.Target{URL: u, Referer: referer, UA: rule.UserAgent}, Kind(u) == "hls") == nil
+func (r *Resolver) probe(ctx context.Context, rule *rules.Rule, u, referer string) *found {
+	size, err := r.probeTarget(ctx, hls.Target{URL: u, Referer: referer, UA: rule.UserAgent}, Kind(u) == "hls")
+	if err != nil {
+		return nil
+	}
+	return &found{URL: u, Referer: referer, sizeBytes: size}
 }
 
 func headerRetryStatus(code int) bool {
@@ -237,7 +262,7 @@ func headerRetryStatus(code int) bool {
 
 // probeTarget 按目标自带的头请求前 1KB；isHLS 时要求内容是 m3u8，否则要求像 mp4/flv 视频流。
 // 失败时返回一句能直接给用户看的原因（只含主机名，不含地址里的签名参数）。
-func (r *Resolver) probeTarget(ctx context.Context, t hls.Target, isHLS bool) error {
+func (r *Resolver) probeTarget(ctx context.Context, t hls.Target, isHLS bool) (int64, error) {
 	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	host := t.URL
@@ -291,12 +316,12 @@ func (r *Resolver) probeTarget(ctx context.Context, t hls.Target, isHLS bool) er
 			err = ue.Err // 去掉错误里带的完整地址
 		}
 		log.Printf("%s 视频探测失败 %s: %v", channel, host, err)
-		return fmt.Errorf("盒子连不上 %s，可能被网络屏蔽", host)
+		return 0, fmt.Errorf("盒子连不上 %s，可能被网络屏蔽", host)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		log.Printf("%s 视频探测失败 %s: HTTP %d", channel, host, resp.StatusCode)
-		return fmt.Errorf("%s 拒绝了盒子的请求（HTTP %d），可能绑定了手机的网络", host, resp.StatusCode)
+		return 0, fmt.Errorf("%s 拒绝了盒子的请求（HTTP %d），可能绑定了手机的网络", host, resp.StatusCode)
 	}
 	head, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -309,7 +334,19 @@ func (r *Resolver) probeTarget(ctx context.Context, t hls.Target, isHLS bool) er
 	}
 	if !ok {
 		log.Printf("%s 视频探测失败 %s: 内容不是视频 (类型 %q, 前 16 字节 %q)", channel, host, ct, head[:min(len(head), 16)])
-		return fmt.Errorf("%s 返回的不是视频", host)
+		return 0, fmt.Errorf("%s 返回的不是视频", host)
 	}
-	return nil
+	// 复用本次探测，不为显示码率再请求一次视频。206 的 Content-Length 只是本次返回的片段长度。
+	if isHLS {
+		return 0, nil
+	}
+	if resp.StatusCode == http.StatusPartialContent {
+		_, total, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
+		n, err := strconv.ParseInt(total, 10, 64)
+		if err == nil && n > 0 {
+			return n, nil
+		}
+		return 0, nil
+	}
+	return max(resp.ContentLength, 0), nil
 }

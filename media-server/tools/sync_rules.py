@@ -6,8 +6,8 @@
 rules/ 目录（见 internal/anime/rulesync，配置项 anime.ruleSync），一般不用再手动跑这个
 脚本；它只用来更新内嵌的兜底规则。
 
-注意：上游某条规则改成了引擎还不支持的写法（比如要验证码）时，跑这个脚本会把它
-直接写进内嵌规则；服务端的自动同步也一样跟着上游走，显示为不可用。
+本脚本直接写入内嵌规则。发布前请检查文件清单，并运行 go run ./tools/rulecheck -dir rules。
+服务端自动同步会校验候选规则，遇到不支持的写法时保留可用旧版。
 
 用法：python tools/sync_rules.py
 """

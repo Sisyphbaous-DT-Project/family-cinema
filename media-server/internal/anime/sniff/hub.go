@@ -29,21 +29,24 @@ type Request struct {
 
 // Job 派给手机的任务
 type Job struct {
-	ID        string `json:"id"`
-	PageURL   string `json:"pageUrl"`
-	Referer   string `json:"referer"`
-	UA        string `json:"ua"`
-	TimeoutMs int    `json:"timeoutMs"`
+	AcceptPlaylist bool   `json:"acceptPlaylist"`
+	ID             string `json:"id"`
+	PageURL        string `json:"pageUrl"`
+	Referer        string `json:"referer"`
+	UA             string `json:"ua"`
+	TimeoutMs      int    `json:"timeoutMs"`
 }
 
 // Result 手机回报的结果。Headers 是嗅探到的那个请求带的头（Referer/User-Agent/Cookie）。
 type Result struct {
-	JobID   string            `json:"jobId"`
-	OK      bool              `json:"ok"`
-	URL     string            `json:"url"`
-	Kind    string            `json:"kind"`
-	Headers map[string]string `json:"headers"`
-	Error   string            `json:"error"`
+	JobID    string            `json:"jobId"`
+	OK       bool              `json:"ok"`
+	URL      string            `json:"url"`
+	Kind     string            `json:"kind"`
+	Headers  map[string]string `json:"headers"`
+	Method   string            `json:"method,omitempty"`
+	Playlist string            `json:"playlist,omitempty"`
+	Error    string            `json:"error"`
 	// Alts 手机嗅探到的其他候选（按可信度从高到低）。主地址盒子读不到时（广告、连不上的 CDN）依次试这些。
 	Alts []Candidate `json:"alts,omitempty"`
 	// 手机代取：令牌短期有效，地址只由盒子根据回报的 RemoteAddr 填写，不信任手机自报地址
@@ -54,9 +57,11 @@ type Result struct {
 
 // Candidate 一个备选的视频地址
 type Candidate struct {
-	URL     string            `json:"url"`
-	Kind    string            `json:"kind"`
-	Headers map[string]string `json:"headers"`
+	Method   string            `json:"method,omitempty"`
+	Playlist string            `json:"playlist,omitempty"`
+	URL      string            `json:"url"`
+	Kind     string            `json:"kind"`
+	Headers  map[string]string `json:"headers"`
 }
 
 // Hub 嗅探任务中枢
@@ -201,7 +206,7 @@ func (h *Hub) Sniff(ctx context.Context, req Request) (Result, error) {
 	dc := h.sf.DoChan(req.Key, func() (any, error) {
 		h.mu.Lock()
 		h.seq++
-		job := &Job{ID: fmt.Sprintf("j%d-%d", time.Now().UnixNano(), h.seq), PageURL: req.PageURL,
+		job := &Job{AcceptPlaylist: true, ID: fmt.Sprintf("j%d-%d", time.Now().UnixNano(), h.seq), PageURL: req.PageURL,
 			Referer: req.Referer, UA: req.UA, TimeoutMs: req.TimeoutMs}
 		ch := make(chan Result, 1)
 		h.pending[job.ID] = ch

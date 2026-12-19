@@ -29,7 +29,7 @@ func (f *flexString) UnmarshalJSON(b []byte) error {
 }
 
 // AntiCrawler 反爬（验证码）配置。和 Kazumi 一样只对"搜索走网页（xpath）"的规则生效；
-// 盒子上没有浏览器，暂不做验证码流程，这类规则标记为不支持（社区规则已陆续改成走接口搜索绕开验证码）。
+// LMM 的网页搜索由用户在手机上完成验证。未适配的验证站点仍标记为不支持。
 type AntiCrawler struct {
 	Enabled bool `json:"enabled"`
 }
@@ -71,6 +71,12 @@ func (r *Rule) Raw() []byte { return r.raw }
 func (r *Rule) SearchByAPI() bool   { return r.SearchMode == ModeAPI }
 func (r *Rule) ChaptersByAPI() bool { return r.ChapterMode == ModeAPI }
 
+// ManualSearch 只开放与手机验证窗口匹配的 LMM 搜索入口，其他域名或搜索方式需单独适配。
+func (r *Rule) ManualSearch() bool {
+	return r.Name == "LMM" && !r.SearchByAPI() && r.AntiCrawler.Enabled && !r.UsePost &&
+		r.BaseURL == "https://www.lmm21.com" && r.SearchURL == r.BaseURL+"/vod/search.html?wd=@keyword"
+}
+
 // Unsupported 返回不支持该规则的原因；空串表示可用。
 func (r *Rule) Unsupported() string {
 	if r.SearchByAPI() {
@@ -78,7 +84,7 @@ func (r *Rule) Unsupported() string {
 			return "incomplete"
 		}
 	} else {
-		if r.AntiCrawler.Enabled {
+		if r.AntiCrawler.Enabled && !r.ManualSearch() {
 			return "captcha"
 		}
 		if r.SearchURL == "" || r.SearchList == "" {
@@ -97,18 +103,20 @@ func (r *Rule) Unsupported() string {
 
 // Info 给前端展示的规则摘要
 type Info struct {
-	Name        string `json:"name"`
-	Version     string `json:"version"`
-	Unsupported string `json:"unsupported,omitempty"`
-	AdBlocker   bool   `json:"adBlocker"`
+	ManualSearch bool   `json:"manualSearch,omitempty"`
+	Name         string `json:"name"`
+	Version      string `json:"version"`
+	Unsupported  string `json:"unsupported,omitempty"`
+	AdBlocker    bool   `json:"adBlocker"`
 }
 
 func (r *Rule) Info() Info {
 	return Info{
-		Name:        r.Name,
-		Version:     string(r.Version),
-		Unsupported: r.Unsupported(),
-		AdBlocker:   r.AdBlocker,
+		ManualSearch: r.ManualSearch(),
+		Name:         r.Name,
+		Version:      string(r.Version),
+		Unsupported:  r.Unsupported(),
+		AdBlocker:    r.AdBlocker,
 	}
 }
 

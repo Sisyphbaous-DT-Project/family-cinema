@@ -268,7 +268,6 @@ const playerTitle = computed(() =>
               :subtitles="episodeSubtitles"
               :audio-lang="episodeAudioLang"
               :cover="cover"
-              :hero-key="`local:${route.params.id}`"
               idle-hint=""
               :title="playerTitle"
               :start-at="startAt"

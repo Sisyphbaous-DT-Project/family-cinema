@@ -15,6 +15,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -25,7 +27,7 @@ import java.util.concurrent.TimeUnit
 
 // 解析助手：盒子静态解析不出视频地址时，会把"播放页"派给在线的手机。
 // 这里用一个看不见的 WebView 打开播放页，拦截它发出的 m3u8/mp4 请求，把真实地址回报给盒子。
-// 和 Kazumi 的做法一致（原生层拦截网络请求，不受网页跨域限制）。
+// 新版盒子还接收非 GET 的 M3U8 正文，旧盒子和旧 WebView 仍用原来的地址嗅探。
 // 只要 App 开着、开关打开，就持续向盒子长轮询取任务；电脑浏览器上点播放也能借用这台手机。
 class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
     private val app = ctx.applicationContext
@@ -34,17 +36,24 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
     private var loopThread: Thread? = null
     private var webView: WebView? = null // 只在主线程访问
     private val relay = RelayServer()
+    private var capture: PlaylistCapture? = null
 
     private val deviceId: String = prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
         prefs.edit().putString("device_id", it).apply()
     }
 
     // score：3=路径以 .m3u8 结尾，2=路径以 .mp4/.flv 结尾，1=只是带 Range 头的媒体请求（地址里没有后缀）
-    private class Hit(val url: String, val headers: Map<String, String>, val score: Int)
+    private class Hit(
+        val url: String, val headers: Map<String, String>, val score: Int,
+        val method: String = "", val playlist: String = ""
+    )
 
     private class Active(val job: JSONObject) {
         val hits = java.util.Collections.synchronizedList(mutableListOf<Hit>())
         val latch = CountDownLatch(1)
+        val requests = LinkedHashMap<String, Map<String, String>>() // 只暂存少量请求头，供无扩展名清单匹配
+        var captured = 0
+        @Volatile var capturing = false
         @Volatile var finished = false
         @Volatile var pickScheduled = false
         @Volatile var result: Hit? = null
@@ -69,7 +78,7 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
         relay.stopRelay()
         prefs.edit().putBoolean("sniff_enabled", false).apply()
         loopThread?.interrupt()
-        main.post { webView?.destroy(); webView = null }
+        main.post { destroyView() }
     }
 
     /** Activity 销毁时调用：停掉线程但不改用户的开关设置 */
@@ -77,7 +86,14 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
         running = false
         relay.stopRelay()
         loopThread?.interrupt()
-        main.post { webView?.destroy(); webView = null }
+        main.post { destroyView() }
+    }
+
+    private fun destroyView() {
+        capture?.stop()
+        capture = null
+        webView?.destroy()
+        webView = null
     }
 
     // ---------- 向盒子长轮询取任务 ----------
@@ -135,10 +151,18 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
         val timeout = job.optLong("timeoutMs", 15000).coerceIn(5000, 30000)
         active = a
         main.post { startOnMain(a, timeout) }
-        a.latch.await(timeout + 3000, TimeUnit.MILLISECONDS)
-        a.finished = true
-        active = null
-        main.post { webView?.let { it.stopLoading(); it.loadUrl("about:blank") } }
+        try {
+            a.latch.await(timeout + 3000, TimeUnit.MILLISECONDS)
+        } finally {
+            a.finished = true
+            if (active === a) active = null
+            main.post {
+                if (active == null) {
+                    capture?.stop()
+                    webView?.let { it.stopLoading(); it.loadUrl("about:blank") }
+                }
+            }
+        }
 
         val res = JSONObject().put("jobId", job.optString("id"))
         val hit = a.result
@@ -149,16 +173,36 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
         val alts = JSONArray()
         synchronized(a.hits) { a.hits.toList() }
             .filter { it.url != hit.url }
-            .distinctBy { it.url }
             .sortedByDescending { it.score }
+            .distinctBy { it.url }
             .take(3)
-            .forEach { alts.put(candidateJson(it, CookieManager.getInstance().getCookie(it.url))) }
+            .forEach { alts.put(candidateJson(it, cookieFor(it))) }
         val main = candidateJson(hit, a.cookie)
         if (relay.port > 0) {
             res.put("relayPort", relay.port).put("relayToken", relay.newTicket())
         }
-        return res.put("ok", true).put("url", main.get("url")).put("kind", main.get("kind"))
-            .put("headers", main.get("headers")).put("alts", alts)
+        for (key in main.keys()) res.put(key, main.get(key))
+        res.put("ok", true).put("alts", alts)
+        // 盒子回报接口限制 1 MiB，按实际 JSON 字节计算，先舍弃低优先级备选。
+        while (res.toString().toByteArray().size > 1024 * 1024) {
+            if (alts.length() == 0) return JSONObject().put("jobId", job.optString("id"))
+                .put("ok", false).put("error", "播放清单太大，请换一条线路")
+            alts.remove(alts.length() - 1)
+        }
+        return res
+    }
+
+    // 只给原生网络层真正观察到的请求附带 Cookie，网页发来的消息不允许指定取 Cookie 的地址。
+    private fun cookieFor(hit: Hit): String? =
+        if (hit.method.isEmpty()) CookieManager.getInstance().getCookie(hit.url) else null
+
+    private fun found(a: Active, hit: Hit) {
+        if (active !== a || a.finished) return
+        a.hits.add(hit)
+        if (hit.score >= 3 || !a.pickScheduled) {
+            a.pickScheduled = true
+            main.postDelayed({ pick(a) }, if (hit.score >= 3) 1200 else 3500)
+        }
     }
 
     private fun candidateJson(hit: Hit, cookie: String?): JSONObject {
@@ -173,13 +217,30 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
         if (!headers.has("User-Agent")) headers.put("User-Agent", currentUA)
         cookie?.let { headers.put("Cookie", it) }
         return JSONObject().put("url", hit.url)
-            .put("kind", if (hit.score == 3) "hls" else "mp4")
+            .put("kind", if (hit.score >= 3) "hls" else "mp4")
             .put("headers", headers)
+            .apply {
+                if (hit.playlist.isNotEmpty()) {
+                    put("method", hit.method)
+                    put("playlist", hit.playlist)
+                }
+            }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(): WebView {
         val wv = WebView(app)
+        // 仅静音后台解析用的 WebView，包括跨域播放器和 Web Audio；不动系统音量和前台播放页。
+        val muted = runCatching {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) return@runCatching false
+            WebViewCompat.setAudioMuted(wv, true)
+            WebViewCompat.isAudioMuted(wv)
+        }.getOrDefault(false)
+        val earlyMute = !muted && runCatching {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return@runCatching false
+            WebViewCompat.addDocumentStartJavaScript(wv, MUTE_JS, setOf("*"))
+            true
+        }.getOrDefault(false)
         // 不挂在界面上的 WebView 默认是 0×0，播放器按容器尺寸初始化会失败：给它一个桌面视口大小
         wv.measure(
             android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY),
@@ -198,11 +259,11 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
         }
         wv.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                // 这个 WebView 看不见，别让页面里的视频出声
-                view.evaluateJavascript(MUTE_JS, null)
+                if (!muted && !earlyMute) view.evaluateJavascript(MUTE_JS, null)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
+                if (!muted && !earlyMute) view.evaluateJavascript(MUTE_JS, null)
                 view.evaluateJavascript(POKE_JS, null)
             }
 
@@ -212,18 +273,15 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
                     val u = request.url.toString()
                     val hdrs = request.requestHeaders ?: emptyMap()
                     val score = if (request.isForMainFrame) 0 else mediaScore(u, hdrs)
-                    if (score > 0 && !isAd(u)) {
-                        Log.d("SniffWorker", "命中 score=$score range=${hdrs.keys.any { it.equals("Range", true) }} $u")
-                        a.hits.add(Hit(u, hdrs, score))
-                        // 第一个命中后再等一小会儿，优先挑 m3u8、避开页面先加载的片头小广告。
-                        // 先到的是 mp4 时多等几秒，给真正的 m3u8 留出出现的时间；m3u8 一到就只再等 1.2 秒。
-                        if (score == 3) {
-                            a.pickScheduled = true
-                            main.postDelayed({ pick(a) }, 1200)
-                        } else if (!a.pickScheduled) {
-                            a.pickScheduled = true
-                            main.postDelayed({ pick(a) }, 3500)
+                    if (a.capturing && !request.isForMainFrame) {
+                        synchronized(a.requests) {
+                            if (a.requests.size >= 64) a.requests.remove(a.requests.keys.first())
+                            a.requests[u] = hdrs.filterKeys { it.lowercase() in FORWARD_HIT_HEADERS ||
+                                it.equals("Referer", true) || it.equals("User-Agent", true) }
                         }
+                    }
+                    if (score > 0 && !isAd(u) && (request.method == "GET" || !a.capturing)) {
+                        found(a, Hit(u, hdrs, score))
                     }
                 }
                 return null // 一律放行，让页面照常加载
@@ -238,7 +296,19 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
     }
 
     private fun startOnMain(a: Active, timeout: Long) {
+        if (a.finished || active !== a) return
         val wv = webView ?: createWebView().also { webView = it }
+        if (a.job.optBoolean("acceptPlaylist")) {
+            a.capturing = runCatching {
+                val helper = capture ?: PlaylistCapture(wv).also { capture = it }
+                helper.start { url, method, playlist ->
+                    if (active !== a || a.finished || a.captured >= 4 || isAd(url)) return@start
+                    a.captured++
+                    val headers = synchronized(a.requests) { a.requests[url] }.orEmpty()
+                    found(a, Hit(url, headers, if (playlist.isEmpty()) 3 else 4, method, playlist))
+                }
+            }.onFailure { Log.w("SniffWorker", "清单捕获不可用，继续使用地址嗅探") }.getOrDefault(false)
+        }
         val ua = a.job.optString("ua")
         currentUA = if (ua.isNotEmpty()) ua else DESKTOP_UA
         wv.settings.userAgentString = currentUA
@@ -260,7 +330,7 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
         val best = hits.maxByOrNull { it.score } // 同分取先到的
         a.finished = true
         a.result = best
-        if (best != null) a.cookie = CookieManager.getInstance().getCookie(best.url)
+        if (best != null) a.cookie = cookieFor(best)
         a.latch.countDown()
     }
 
@@ -297,10 +367,12 @@ class SniffWorker(ctx: Context, private val prefs: SharedPreferences) {
             return AD_WORDS.any { l.contains(it) }
         }
 
-        // 让页面里所有 <video>/<audio> 的 play() 先静音
+        // 老内核兜底。站点可能在自动起播后再次恢复音量。
         private const val MUTE_JS =
             "(function(){try{var p=HTMLMediaElement.prototype.play;if(p.__fc)return;" +
-                "HTMLMediaElement.prototype.play=function(){try{this.muted=true;this.volume=0}catch(e){}return p.apply(this,arguments)};" +
+                "function mute(v){if(v instanceof HTMLMediaElement){if(!v.muted)v.muted=true;if(v.volume)v.volume=0}}" +
+                "['play','playing','volumechange'].forEach(function(t){document.addEventListener(t,function(e){mute(e.target)},true)});" +
+                "HTMLMediaElement.prototype.play=function(){try{mute(this)}catch(e){}return p.apply(this,arguments)};" +
                 "HTMLMediaElement.prototype.play.__fc=1}catch(e){}})();"
 
         // 尝试起播：对 <video> 调 play，并点击常见播放器的"开始播放"按钮（含同源 iframe 里的）

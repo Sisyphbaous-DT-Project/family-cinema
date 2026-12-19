@@ -1,5 +1,5 @@
 import type {
-  BgmEpisode, CalendarDay, ResolveResult, Road, RuleInfo, RuleSyncStatus, SearchResult, SourceItem, Subject,
+  BgmEpisode, CalendarDay, ResolveResult, Road, RuleInfo, RuleSyncStatus, SearchResult, SourceItem, Subject, Verification,
 } from './types'
 import { bangumi } from './bangumi'
 import { isOffline } from '../composables/cache'
@@ -55,6 +55,10 @@ export const api = {
   ruleSync: () => get<RuleSyncStatus>('/rules/sync'),
   // 马上检查一次规则更新，跑完才返回；这一轮没成功会按 error 抛出来
   ruleSyncNow: () => post<RuleSyncStatus>('/rules/sync', {}),
+  verifications: () => get<Verification[]>('/source/verification'),
+  requestVerification: (q: string) => post<Verification>('/source/verification', { q }),
+  finishVerification: (data: { id: string; cancel: true } | { id: string; items: SourceItem[] }) =>
+    post<{ ok: boolean }>('/source/verification', data),
   sourceSearch: (rule: string, kw: string, signal?: AbortSignal) =>
     get<{ items: SourceItem[]; error?: string }>(`/source/search?rule=${q(rule)}&q=${q(kw)}`, signal),
   sourceChapters: (rule: string, src: string, signal?: AbortSignal) =>

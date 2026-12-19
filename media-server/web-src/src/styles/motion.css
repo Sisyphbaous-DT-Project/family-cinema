@@ -32,9 +32,9 @@
 
 /* 往里走：新页面从右边带着惯性推进来，旧页面往左退一点、变淡，像叠在一起的卡片 */
 html[data-vt="forward"]::view-transition-old(root) { animation-name: vt-recede-left; }
-html[data-vt="forward"]::view-transition-new(root) { animation-name: vt-enter-right; box-shadow: var(--page-shadow); }
+html[data-vt="forward"]::view-transition-new(root) { animation-name: vt-enter-right; }
 /* 往回退：上面那张卡片滑回右边，下面的页面跟着回到原位 */
-html[data-vt="back"]::view-transition-old(root) { animation-name: vt-exit-right; z-index: 1; box-shadow: var(--page-shadow); }
+html[data-vt="back"]::view-transition-old(root) { animation-name: vt-exit-right; z-index: 1; }
 html[data-vt="back"]::view-transition-new(root) { animation-name: vt-return-left; }
 
 /* 底部标签之间：顺着标签的方向横移一小段并交叉淡变，新页面落地时带一点弹 */
@@ -50,17 +50,26 @@ html[data-vt="fade"]::view-transition-new(root) { animation: vt-zoom-in 480ms va
 /* 有主角（海报、搜索框）飞过去的时候，页面本身不再左右推，把舞台让给主角：
    往里走 = 旧页面往后沉下去，新页面从下面浮上来；往回退 = 反过来 */
 html[data-vt="forward"][data-vt-hero]::view-transition-old(root) { animation: vt-sink 420ms var(--ease-out-expo) both; }
-html[data-vt="forward"][data-vt-hero]::view-transition-new(root) { animation: vt-rise 520ms var(--ease-soft) 30ms both; box-shadow: none; }
-html[data-vt="back"][data-vt-hero]::view-transition-old(root) { animation: vt-drop 360ms var(--ease-out-expo) both; box-shadow: none; }
+html[data-vt="forward"][data-vt-hero]::view-transition-new(root) { animation: vt-rise 520ms var(--ease-soft) 30ms both; }
+html[data-vt="back"][data-vt-hero]::view-transition-old(root) { animation: vt-drop 360ms var(--ease-out-expo) both; }
 html[data-vt="back"][data-vt-hero]::view-transition-new(root) { animation: vt-surface 520ms var(--ease-soft) both; }
 
 /* 主角：从旧位置飞到新位置，大小一起变，落地时轻轻弹一下 */
 ::view-transition-group(hero) {
   animation-duration: var(--dur-hero);
   animation-timing-function: var(--ease-spring);
-  border-radius: 14px;
+}
+/* 外层交给浏览器变换位置和大小。内层裁剪快照，阴影和圆角跟着实际元素变化。 */
+::view-transition-image-pair(hero) {
   overflow: clip;
-  box-shadow: 0 14px 36px rgb(0 0 0 / 0.24);
+  animation-name: vt-frame;
+  animation-duration: inherit;
+  animation-timing-function: var(--ease-soft);
+  animation-fill-mode: both;
+}
+@keyframes vt-frame {
+  from { border-radius: var(--vt-from-radius); box-shadow: var(--vt-from-shadow); }
+  to { border-radius: var(--vt-to-radius, var(--vt-from-radius)); box-shadow: var(--vt-to-shadow, none); }
 }
 /* 形状不同（竖海报 ↔ 横的播放器）时裁着变，不拉伸 */
 ::view-transition-old(hero),
@@ -76,7 +85,7 @@ html[data-vt="back"][data-vt-hero]::view-transition-new(root) { animation: vt-su
 
 /* 搜索框：不缩放文字，像窗帘一样从起点展开成搜索栏 */
 html[data-vt-hero="search"]::view-transition-group(hero),
-html[data-vt-hero="pansou"]::view-transition-group(hero) { border-radius: 16px; box-shadow: none; animation-duration: 540ms; }
+html[data-vt-hero="pansou"]::view-transition-group(hero) { animation-duration: 540ms; }
 html[data-vt-hero="search"]::view-transition-old(hero),
 html[data-vt-hero="search"]::view-transition-new(hero),
 html[data-vt-hero="pansou"]::view-transition-old(hero),
@@ -98,8 +107,8 @@ html[data-vt] .nav { transition: none; }
 ::view-transition-new(navbar) { animation: none; }
 
 @keyframes vt-recede-left { to { transform: translateX(-28%); opacity: 0.4; } }
-@keyframes vt-enter-right { from { transform: translateX(100%); } }
-@keyframes vt-exit-right { to { transform: translateX(100%); } }
+@keyframes vt-enter-right { from { transform: translateX(100%); box-shadow: var(--page-shadow); } }
+@keyframes vt-exit-right { to { transform: translateX(100%); box-shadow: var(--page-shadow); } }
 @keyframes vt-return-left { from { transform: translateX(-28%); opacity: 0.4; } }
 @keyframes vt-out-left { to { transform: translateX(-12%); opacity: 0; } }
 @keyframes vt-out-right { to { transform: translateX(12%); opacity: 0; } }
@@ -117,13 +126,13 @@ html[data-vt] .nav { transition: none; }
 /* 新旧页面同时在场、一起动，不再"旧的先消失、新的再出现" */
 .page-push-enter-active, .page-push-leave-active,
 .page-pop-enter-active, .page-pop-leave-active {
-  transition: transform var(--dur-page) var(--ease-soft), opacity var(--dur-page) var(--ease-soft);
+  transition: transform var(--dur-page) var(--ease-soft), opacity var(--dur-page) var(--ease-soft), box-shadow var(--dur-page) var(--ease-soft);
 }
-.page-push-enter-active { z-index: 2; box-shadow: var(--page-shadow); }
-.page-push-enter-from { transform: translateX(100%); }
+.page-push-enter-active { z-index: 2; }
+.page-push-enter-from { transform: translateX(100%); box-shadow: var(--page-shadow); }
 .page-push-leave-to { transform: translateX(-28%); opacity: 0.4; }
-.page-pop-leave-active { z-index: 2; box-shadow: var(--page-shadow); }
-.page-pop-leave-to { transform: translateX(100%); }
+.page-pop-leave-active { z-index: 2; }
+.page-pop-leave-to { transform: translateX(100%); box-shadow: var(--page-shadow); }
 .page-pop-enter-from { transform: translateX(-28%); opacity: 0.4; }
 
 .page-tab-next-enter-active, .page-tab-prev-enter-active { transition: transform 540ms var(--ease-spring), opacity 300ms ease-out; }
@@ -158,7 +167,7 @@ html[data-vt] .nav { transition: none; }
 
 /* 系统开了"减少动画"：所有动作直接到位 */
 @media (prefers-reduced-motion: reduce) {
-  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+  ::view-transition-group(*), ::view-transition-image-pair(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
   .reveal { animation: none; }
   *, *::before, *::after { transition-duration: 1ms !important; }
 }

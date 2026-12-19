@@ -7,6 +7,8 @@ import { coverHint, holdTransition } from '../composables/motion'
 import { fmtSize } from '../api/local'
 import type { Subject } from '../api/types'
 import { usePlayback } from '../composables/usePlayback'
+import { qualityText } from '../composables/roads'
+import { canVerify } from '../composables/verification'
 import { useAnimeDownloads } from '../composables/animeDownloads'
 import { playerPrefs } from '../composables/playerPrefs'
 import { useScrolled } from '../composables/useScrolled'
@@ -164,9 +166,9 @@ function onEnded() {
             <VideoPlayer
               :src="pb.play.src"
               :kind="pb.play.kind"
+              :on-quality="pb.reportQuality"
               :series-key="`anime:${id}`"
               :cover="cover"
-              :hero-key="`play:${id}`"
               :title="playerTitle"
               :start-at="pb.play.startAt"
               :resolving="pb.play.resolving"
@@ -199,11 +201,19 @@ function onEnded() {
                 :key="st.rule.name"
                 :selected="pb.sel.rule === st.rule.name"
                 :loading="st.status === 'loading'"
-                :disabled="st.status !== 'loading' && !st.items.length"
+                :disabled="st.status !== 'loading' && !st.items.length && !st.rule.manualSearch"
                 :badge="badge(st)"
                 :title="st.error"
                 @click="pb.chooseRule(st.rule.name, true)"
-              >{{ st.rule.name }}<span v-if="st.items.length" class="accelmark">支持下载加速</span></Chip>
+              >{{ st.rule.name }}<span v-if="st.items.length" class="accelmark">支持下载加速</span>
+                <span v-else-if="st.rule.manualSearch && st.status !== 'loading'" class="verify-label">
+                  {{ canVerify ? '去验证' : '手机验证' }}
+                </span>
+              </Chip>
+            </div>
+            <div v-if="pb.verification.waiting.value" class="note t-body-m">
+              <span class="grow">{{ canVerify ? '等待 LMM 验证，点 LMM 可重新打开' : '请在手机 App 1.15 或更新版的「推荐」页点「去验证」' }}，5 分钟内有效。</span>
+              <Button variant="text" small @click="pb.verification.cancel">取消</Button>
             </div>
 
             <!-- 该片源搜到的作品（多个时可切换） -->
@@ -216,15 +226,25 @@ function onEnded() {
             </button>
 
             <!-- 线路 -->
-            <template v-if="pb.roads.value.length > 1">
+            <template v-if="pb.roadOptions.value.length">
               <div class="label t-label-l muted">线路</div>
-              <div class="chips">
+              <div class="roads">
                 <Chip
-                  v-for="(r, i) in pb.roads.value"
-                  :key="i"
-                  :selected="pb.sel.road === i"
-                  @click="pb.chooseRoad(i)"
-                >{{ r.name }}</Chip>
+                  v-for="r in pb.roadOptions.value"
+                  :key="r.key"
+                  class="road"
+                  :selected="pb.sel.road === r.index"
+                  :aria-pressed="pb.sel.road === r.index"
+                  @click="pb.chooseRoad(r.index)"
+                >
+                  <span class="road-name">
+                    {{ r.title }}
+                    <span v-if="r.quality && (pb.sel.road !== r.index || !pb.measured.value)" class="previous">上次测得</span>
+                  </span>
+                  <span v-if="r.hint" class="road-note">{{ r.hint }}</span>
+                  <span v-if="r.warning" class="road-note warning">{{ r.warning }}</span>
+                  <span v-if="r.quality" class="road-note" :title="`${r.quality.width} × ${r.quality.height}`">{{ qualityText(r.quality) }}</span>
+                </Chip>
               </div>
             </template>
 
@@ -372,6 +392,7 @@ function onEnded() {
 .dlbar i { display: block; height: 100%; border-radius: 3px; background: var(--md-sys-color-primary); transition: width var(--md-dur-long) var(--md-ease-standard); }
 .dlmeta { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .dlmeta > span { min-width: 0; }
+.verify-label { margin-left: 5px; font-size: 12px; color: var(--md-sys-color-primary); }
 .accelmark { margin-left: 2px; font-size: 10px; color: var(--md-sys-color-primary); white-space: nowrap; }
 .ep.picked { background: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container); box-shadow: inset 0 0 0 2px var(--md-sys-color-primary); }
 .ep .lab { text-align: center; }
@@ -391,6 +412,14 @@ function onEnded() {
 .src, .intro { padding: 12px 16px 32px; display: flex; flex-direction: column; gap: 12px; }
 .label { margin-top: 4px; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.roads { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 152px), 1fr)); gap: 8px; }
+.roads .road { position: relative; height: auto; min-height: 40px; padding: 7px 10px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.road-name { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; }
+.road.is-selected .road-name { padding-right: 22px; }
+.previous { color: var(--md-sys-color-on-surface-variant); font-size: 11px; font-weight: 400; }
+.road :deep(.m3-icon) { position: absolute; top: 9px; right: 8px; }
+.road-note { display: block; font-size: 12px; font-weight: 400; line-height: 17px; font-variant-numeric: tabular-nums; }
+.road-note.warning { color: var(--md-sys-color-error); }
 .item { display: flex; align-items: center; gap: 8px; padding: 12px 12px 12px 16px; border-radius: 16px; background: var(--fc-card); box-shadow: var(--fc-float); text-align: left; }
 .item:disabled { opacity: 1; }
 .item .grow { display: flex; flex-direction: column; min-width: 0; flex: 1; }

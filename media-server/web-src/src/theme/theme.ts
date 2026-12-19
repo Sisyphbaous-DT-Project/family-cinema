@@ -2,7 +2,7 @@
 import { reactive, watch } from 'vue'
 import { argbFromHex, Hct, hexFromArgb, themeFromSourceColor, TonalPalette } from '@material/material-color-utilities'
 import { readJSON, writeJSON } from '../composables/storage'
-import { bcall } from '../composables/bridge'
+import { bcall, bjson } from '../composables/bridge'
 
 export type ThemeMode = 'auto' | 'light' | 'dark'
 
@@ -91,7 +91,7 @@ let mq: MediaQueryList | null = null
 function isDark(): boolean {
   if (themeState.mode === 'dark') return true
   if (themeState.mode === 'light') return false
-  return !!mq && mq.matches
+  return bcall((b) => b.systemDark?.()) ?? !!mq?.matches
 }
 
 /** 把当前主题写进 :root，并同步浏览器地址栏颜色 */
@@ -108,13 +108,22 @@ export function applyTheme(): void {
 }
 
 export function initTheme(): void {
-  const saved = readJSON<{ mode?: ThemeMode; seed?: string }>(KEY, {})
+  type Preference = { mode?: ThemeMode; seed?: string }
+  const native = bjson<Preference | null>((b) => b.getThemePreference?.(), null)
+  const saved = native ?? readJSON<Preference | null>(KEY, null) ?? {}
   if (saved.mode === 'light' || saved.mode === 'dark' || saved.mode === 'auto') themeState.mode = saved.mode
   if (saved.seed && /^#[0-9a-f]{6}$/i.test(saved.seed)) themeState.seed = saved.seed
+  // 只在当前来源确实存过偏好时迁移，首次离线启动不要把默认值写死。
+  if (!native && (saved.mode === 'light' || saved.mode === 'dark' || saved.mode === 'auto')) {
+    bcall((b) => b.setThemePreference?.(themeState.mode, themeState.seed))
+  }
   mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null
-  mq?.addEventListener?.('change', () => themeState.mode === 'auto' && applyTheme())
+  const syncSystem = () => { if (themeState.mode === 'auto') applyTheme() }
+  mq?.addEventListener?.('change', syncSystem)
+  window.addEventListener('fc-system-theme', syncSystem)
   applyTheme()
   watch(themeState, () => {
+    bcall((b) => b.setThemePreference?.(themeState.mode, themeState.seed))
     writeJSON(KEY, { mode: themeState.mode, seed: themeState.seed })
     applyTheme()
   })

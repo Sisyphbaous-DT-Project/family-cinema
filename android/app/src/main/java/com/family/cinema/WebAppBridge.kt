@@ -25,6 +25,7 @@ class WebAppBridge(
     private val onSystemBars: (Int, Boolean) -> Unit,
     private val sniffWorker: SniffWorker,
     private val proxyRouter: ProxyRouter,
+    private val onLmmSearch: (String, String) -> Unit,
     private val onBgmResult: (String, String) -> Unit
 ) {
     private val bgmExecutor = Executors.newFixedThreadPool(3)
@@ -115,6 +116,13 @@ class WebAppBridge(
     }
 
     @JavascriptInterface
+    fun verifyLmm(id: String, keyword: String): Boolean {
+        if (!isOnlineCheck() || bgmClosed || id.length !in 1..64 || keyword.isBlank() || keyword.length > 512) return false
+        onLmmSearch(id, keyword)
+        return true
+    }
+
+    @JavascriptInterface
     fun isOnline(): String = if (isOnlineCheck()) "1" else "0"
 
     @JavascriptInterface
@@ -155,6 +163,23 @@ class WebAppBridge(
     @JavascriptInterface
     fun setKeepScreenOn(on: Boolean) {
         onKeepScreenOn(on)
+    }
+
+    // 跨盒子地址和离线端口共用用户选择。bar_dark 只表示上次显示结果，不能用来还原偏好。
+    @JavascriptInterface
+    fun systemDark(): Boolean {
+        val mode = ctx.resources.configuration.uiMode
+        return (mode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+
+    @JavascriptInterface
+    fun getThemePreference(): String = prefs.getString("theme_pref", "") ?: ""
+
+    @JavascriptInterface
+    fun setThemePreference(mode: String, seed: String) {
+        if (mode !in listOf("auto", "light", "dark") || !seed.matches(Regex("#[0-9a-fA-F]{6}"))) return
+        val value = JSONObject().put("mode", mode).put("seed", seed).toString()
+        prefs.edit().putString("theme_pref", value).apply()
     }
 
     // 状态栏、底部手势条跟着网页的页面底色走（网页换主题色/切深浅色时调用），和标题栏连成一整块。

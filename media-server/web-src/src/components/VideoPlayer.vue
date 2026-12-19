@@ -8,6 +8,8 @@ import { useSuperResolution } from '../composables/useSuperResolution'
 import { useSubtitles } from '../composables/useSubtitles'
 import { usePlayerGestures } from '../composables/usePlayerGestures'
 import { toast } from '../composables/snackbar'
+import { measureQuality } from '../composables/streamQuality'
+import type { Quality } from '../composables/roads'
 import type { Subtitle } from '../api/local'
 import IconButton from './m3/IconButton.vue'
 import Spinner from './m3/Spinner.vue'
@@ -19,6 +21,7 @@ const props = defineProps<{
   /** 播放地址（盒子播放代理的相对地址）；为空时只显示占位/提示 */
   src?: string
   kind?: 'hls' | 'mp4'
+  onQuality?: (src: string, quality: Quality, duration: number) => void
   /** 按作品记住超分和字幕选择，换集不换键 */
   seriesKey: string
   /** 只有本地在线条目传入；缓存和离线播放不请求字幕文件 */
@@ -33,10 +36,8 @@ const props = defineProps<{
   message?: string
   hasPrev?: boolean
   hasNext?: boolean
-  /** 封面：视频第一帧出来前铺在播放器里（模糊背景 + 中间一张海报），换页时海报从列表飞到这里 */
+  /** 封面：视频第一帧出来前铺在播放器里（模糊背景 + 中间一张海报），换页时整个播放器一起过渡 */
   cover?: string
-  /** 中间那张海报的换页主角键（见 composables/motion.ts） */
-  heroKey?: string
   /** 没有播放地址时的提示；传空字符串就不显示 */
   idleHint?: string
 }>()
@@ -81,6 +82,7 @@ const {
 } = useSubtitles(() => props.subtitles ?? [], () => props.audioLang, () => props.seriesKey)
 
 let hls: Hls | null = null
+let detachSource: (() => void) | undefined
 let hideTimer: ReturnType<typeof setTimeout> | undefined
 let lastProgressEmit = 0
 let recoverTries = 0
@@ -88,7 +90,7 @@ let recoverTries = 0
 let posReady = true
 
 // 封面什么时候化开：视频画面就位（第一帧或跳到上次的位置）之后；
-// 刚打开页面时至少留一会儿，让从列表飞过来的海报先落稳，再化成视频
+// 刚打开页面时至少留一会儿，让播放器的转场先落稳，再化成视频
 const framed = ref(false)
 const coverUntil = Date.now() + 900
 let loadSeq = 0 // 换了集就作废上一集还没到点的"化开"
@@ -111,6 +113,8 @@ let rotatedByUs = false
 
 // ---------- 装载视频 ----------
 function destroy() {
+  detachSource?.()
+  detachSource = undefined
   stopSr()
   hls?.destroy()
   hls = null
@@ -138,21 +142,34 @@ function load() {
   const startAt = playerPrefs.resume && props.startAt && props.startAt > 3 ? props.startAt : 0
   posReady = !startAt
   lastProgressEmit = Date.now() // 起播后 5 秒内不触发定时保存（durationchange 等事件也会走到这里）
+  const seekReady = () => {
+    posReady = true
+    markFramed()
+  }
   const begin = () => {
     if (startAt) {
-      v.addEventListener('seeked', () => {
-        posReady = true
-        markFramed()
-      }, { once: true })
+      v.addEventListener('seeked', seekReady, { once: true })
       v.currentTime = startAt
     }
     v.play().catch(() => {
       /* 浏览器不让自动播放时，等用户点一下大播放按钮 */
     })
   }
+  const src = props.src
+  const report = props.onQuality
+  const attachSource = (instance: Hls | null) => {
+    const stop = report && measureQuality(v, instance, (q, duration) => report(src, q, duration))
+    // 快速切线时元数据可能还没到，上一集的起播位置和测量都不能带进下一集。
+    detachSource = () => {
+      stop?.()
+      v.removeEventListener('loadedmetadata', begin)
+      v.removeEventListener('seeked', seekReady)
+    }
+  }
   if (props.kind === 'mp4' || !Hls.isSupported()) {
     // mp4，或不支持 MSE 的环境（如 iOS 原生 HLS）走原生播放
-    v.src = props.src
+    attachSource(null)
+    v.src = src
     v.addEventListener('loadedmetadata', begin, { once: true })
     return
   }
@@ -173,7 +190,8 @@ function load() {
       hls = null
     }
   })
-  hls.loadSource(props.src)
+  attachSource(hls)
+  hls.loadSource(src)
   hls.attachMedia(v)
 }
 
@@ -511,7 +529,7 @@ const controlsVisible = computed(() => showControls.value || !playing.value || s
     <Transition name="vcover">
       <div v-if="cover && !framed" class="vcover">
         <div class="vc-bg" :style="coverBg" />
-        <img class="vc-poster" :src="cover" alt="" :data-hero="heroKey" data-hero-p="2" />
+        <img class="vc-poster" :src="cover" alt="" />
       </div>
     </Transition>
 

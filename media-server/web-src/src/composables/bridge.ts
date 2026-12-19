@@ -3,7 +3,11 @@ interface NativeBridge {
   setOrientation?: (o: string) => void
   setKeepScreenOn?: (on: boolean) => void
   /** App 1.5 起：把手机状态栏、底部手势条刷成页面底色（dark=深色模式，用白色图标） */
+  systemDark?: () => boolean
+  getThemePreference?: () => string
+  setThemePreference?: (mode: string, seed: string) => void
   setSystemBars?: (color: string, dark: boolean) => void
+  verifyLmm?: (id: string, keyword: string) => boolean
   startSniffWorker?: () => string
   stopSniffWorker?: () => string
   isSniffWorkerRunning?: () => string

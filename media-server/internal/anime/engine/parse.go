@@ -29,6 +29,7 @@ type Episode struct {
 
 // Road 一条播放线路（含若干集）
 type Road struct {
+	ID       string    `json:"id,omitempty"` // 站点的选集面板标识（有则保留）
 	Name     string    `json:"name"`
 	Episodes []Episode `json:"episodes"`
 }
@@ -214,8 +215,9 @@ func ParseChapters(r *rules.Rule, body []byte, contentType, pageURL string) ([]R
 	} else if roadNodes, err = queryAllXPath(doc, x.roads); err != nil {
 		return nil, fmt.Errorf("chapterRoads 表达式无效: %w", err)
 	}
+	labels := roadLabels(r.Name, doc, roadNodes)
 	var roads []Road
-	for _, rn := range roadNodes {
+	for i, rn := range roadNodes {
 		epNodes, err := queryAllXPath(rn, x.result)
 		if err != nil {
 			return nil, fmt.Errorf("chapterResult 表达式无效: %w", err)
@@ -235,7 +237,10 @@ func ParseChapters(r *rules.Rule, body []byte, contentType, pageURL string) ([]R
 		if len(eps) == 0 {
 			continue
 		}
-		roads = append(roads, Road{Name: fmt.Sprintf("线路 %d", len(roads)+1), Episodes: eps})
+		road := labels[i]
+		road.Name = firstNonEmpty(road.Name, fmt.Sprintf("线路 %d", len(roads)+1))
+		road.Episodes = eps
+		roads = append(roads, road)
 	}
 	return roads, nil
 }

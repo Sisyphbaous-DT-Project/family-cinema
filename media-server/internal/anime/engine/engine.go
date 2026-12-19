@@ -106,6 +106,9 @@ func (e *Engine) Search(ctx context.Context, r *rules.Rule, kw string) ([]Item, 
 	if reason := r.Unsupported(); reason != "" {
 		return nil, errors.New("规则暂不支持: " + reason)
 	}
+	if r.ManualSearch() {
+		return nil, errors.New("请在手机 App 中手动验证 LMM")
+	}
 	if r.SearchByAPI() {
 		return e.searchAPI(ctx, r, kw)
 	}

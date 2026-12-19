@@ -10,9 +10,11 @@
 .\windows\build.ps1 -Settings C:\Release\release-settings.json -Output C:\Release\FamilyCinema-Setup.exe
 ```
 
-设置字段：`Version`、`SourceCommit`、`SourceUrl`、`SourceSha256`、`ApkUrl`、`ApkSha256`、`ApkVersionCode`、`ApkVersionName`、`GoVersion`（不含 `go` 前缀）、`GoSha256`、`PansouSha256`。声音工具可选，配置 `FFmpegUrl` 和 `FFmpegSha256` 才启用安装选项。支持静态与 shared Windows ZIP；shared 构建的 DLL、许可和说明会一起保留，安装前实际执行工具版本检查。所有校验值为 SHA256，内嵌到 EXE，不从下载镜像读取可信校验值。
+设置字段：`Version`、`SourceCommit`、`SourceUrl`、`SourceSha256`、`ApkUrl`、`ApkSha256`、`ApkVersionCode`、`ApkVersionName`、`GoVersion`（不含 `go` 前缀）、`GoSha256`、`PansouSha256`。
 
-源码和 APK 可使用 gh-proxy.org、gh-proxy.com、ghfast.top、ghproxy.net 与官方地址；Go 使用阿里云、中科大和官方源。每个文件下载前会在后台并行取样测速，按实际吞吐自动选择可用源，失败后切换备用源，并缓存最近的测速及成功记录。所有内容仍须通过内嵌校验值。编译前也对 goproxy.cn、goproxy.io 的实际模块 ZIP 取样测速，按结果排序并使用可在网络失败后切换的 `|` 分隔，保留 Go 校验数据库验证。镜像可用性取决于用户网络，失败会显示原因，可重复执行安装。
+默认发行配置使用 `"FFmpegLatest": true`。仅在安装或修复时勾选声音工具，安装器才读取 FFmpeg-Builds 的 `latest/checksums.sha256`，按数字版本选择最新 Windows x64 LGPL 共享版。ZIP 可从镜像下载，清单只取自上游。解压后保留 DLL、许可和说明，并执行 ffmpeg 与 ffprobe 的版本检查。定制发行仍可关闭此选项并指定 `FFmpegUrl` 和 `FFmpegSha256` 来锁定版本。
+
+源码和 APK 可使用 gh-proxy.org、gh-proxy.com、ghfast.top、ghproxy.net 与官方地址；Go 使用阿里云、中科大和官方源。每个文件下载前会在后台并行取样测速，按实际吞吐自动选择可用源，失败后切换备用源，并缓存最近的测速及成功记录。源码、Go、APK 和盘搜继续使用内嵌校验值。编译前也对 goproxy.cn、goproxy.io 的实际模块 ZIP 取样测速，按结果排序并使用可在网络失败后切换的 `|` 分隔，保留 Go 校验数据库验证。镜像可用性取决于用户网络，失败会显示原因，可重复执行安装。
 
 国内 Go 和工具镜像使用直连，避免继承电脑上的显式代理后绕远；其他下载遵循当前网络的可用代理设置。编译器的 `NO_PROXY` 只设置在本次子进程中，保留原值，不修改系统代理或其他软件。代理的 TUN 模式仍由用户自己的网络工具控制。
 
