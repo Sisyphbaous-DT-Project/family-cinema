@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, reactive, ref, type Ref } from 'vue'
 import { api } from '../api/client'
 import type { Road, RuleInfo, SourceItem, Subject } from '../api/types'
 import { isRuleEnabled } from './settings'
-import { rankItems, searchTitles, seasonOf, titleSeason } from './useSources'
+import { loadSiteGuide, rankItems, searchTitles, seasonOf, titleSeason, type SiteGuide } from './useSources'
 import { readJSON, writeJSON } from './storage'
 import { playerPrefs } from './playerPrefs'
 import { toast } from './snackbar'
@@ -11,6 +11,7 @@ import { useManualSearch } from './verification'
 
 export interface SourceState {
   rule: RuleInfo
+  guide?: SiteGuide
   status: 'loading' | 'done' | 'error'
   items: SourceItem[]
   error: string
@@ -31,7 +32,6 @@ interface Watch {
 }
 
 const LAST_RULE_KEY = 'fc.lastRule'
-const preferredSites = ['giriGiriLove', 'Fantuan', 'blbl']
 const errMsg = (e: unknown, fb: string) => (e instanceof Error ? e.message : fb)
 
 /**
@@ -52,7 +52,8 @@ export function usePlayback(subjectId: number, subject: Ref<Subject | null>) {
 
   const WATCH_KEY = `fc.watch.${subjectId}`
   let saved = readJSON<Watch | null>(WATCH_KEY, null)
-  const lastRule = (playerPrefs.resume && saved?.rule) || readJSON<string>(LAST_RULE_KEY, '') || preferredSites[0]
+  const guidePromise = loadSiteGuide()
+  let lastRule = (playerPrefs.resume && saved?.rule) || readJSON<string>(LAST_RULE_KEY, '')
   let userPicked = false
   let searchEpoch = 0
   let chaptersSeq = 0
@@ -99,14 +100,17 @@ export function usePlayback(subjectId: number, subject: Ref<Subject | null>) {
     } catch (e) {
       toast('获取片源列表失败：' + errMsg(e, ''))
     }
+    const guide = await guidePromise
     if (epoch !== searchEpoch) return
-    // 展示顺序固定，续播站也先进搜索队列。其余站点保留上游顺序。
+    // 只排当前启用的站。下架站的说明留在文件里，新站按规则列表的原顺序排在后面。
+    const preferredSites = guide.size ? [...guide.keys()] : ['giriGiriLove']
+    lastRule ||= preferredSites.find((name) => rules.some((r) => r.name === name)) ?? ''
     const rank = (r: RuleInfo) => {
       const i = preferredSites.indexOf(r.name)
       return i === -1 ? preferredSites.length : i
     }
     rules.sort((a, b) => rank(a) - rank(b))
-    sources.value = rules.map((rule) => ({ rule, status: 'loading', items: [], error: '' }))
+    sources.value = rules.map((rule) => ({ rule, guide: guide.get(rule.name), status: 'loading', items: [], error: '' }))
     // 最多同时搜 4 个站，别把盒子和站点都压垮
     const queue = [...sources.value].sort((a, b) => Number(b.rule.name === lastRule) - Number(a.rule.name === lastRule))
     let next = 0
@@ -239,7 +243,7 @@ export function usePlayback(subjectId: number, subject: Ref<Subject | null>) {
       }
       // 每部作品、站点与匹配条目单独记画质，不存带签名的播放地址。
       qualityKey = `fc.quality.${subjectId}.${sel.rule}.${item.name}`
-      roadOptions.value = rankRoads(sel.rule, r.roads, readJSON(qualityKey, {}) ?? {})
+      roadOptions.value = rankRoads(sel.rule, r.roads, readJSON(qualityKey, {}) ?? {}, currentSource.value?.guide?.roads)
       const w = playerPrefs.resume ? saved : null
       if (w && w.rule === sel.rule && w.src === item.src) {
         saved = null

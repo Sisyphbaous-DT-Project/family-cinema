@@ -35,6 +35,39 @@ Windows 用户优先使用同一 Release 中的一键 EXE 与已签名 APK，见
 
 网页通过主服务的 `/api/pansou/search` 同源访问盘搜，`/api/features` 提供功能开关。Windows 安装器为盘搜分配本机端口，并禁用盘搜时隐藏搜索入口；原盒子配置没有 `pansou` 段时仍默认使用本机 8888。Windows 使用系统磁盘空间接口，转码工具命名为 `ffmpeg.exe` 和 `ffprobe.exe`，媒体处理恢复仅清理核实属于本服务的进程。
 
+### 片源和线路说明
+
+播放页每次打开时读取 [source-guide.json](../media-server/web/static/source-guide.json)。默认说明随服务一起提供。如果只想修改自己家里看到的文字和排序，先复制这份文件，再按下面的位置保存。
+
+| 使用方式 | 在哪里修改 |
+| --- | --- |
+| Windows 一键安装 | 程序安装目录下的 `data\source-guide.json`，更新时会保留 |
+| 自己运行服务或使用安卓盒子 | 主程序旁的 `web/static/source-guide.json`，目录不存在时可以新建 |
+| 维护仓库默认说明 | `media-server/web/static/source-guide.json`，只改这一个文件即可 |
+
+也可以从运行中的服务器下载当前文件，例如 [打开片源说明](http://box.local:8088/static/source-guide.json)，把示例里的主机名换成自己的服务器地址。保存为 UTF-8，重新进入播放页即可看到修改。无需重新构建网页、重启服务或更新 App。若想恢复程序自带的版本，移走自己保存的文件即可。
+
+每个片源占一段。下面只展示一个片源的写法，实际编辑时保留文件里其他片源的内容。
+
+```json
+[
+  {
+    "name": "示例站",
+    "alias": "显示在站名旁边的简称",
+    "note": "这里有简体和繁体两种字幕。想看刚更新的一集，可以先试试繁体版。",
+    "roads": {
+      "简体": "有些番还配了日文，可以对照原话看。",
+      "繁体": "有时更新得早一些，人名的译法可能和简体版不同。"
+    }
+  }
+]
+```
+
+- `name` 填「设置 → 播放源」里的规则名，保留大小写。把整段向前移，播放页就会优先展示和搜索这个站。上次观看的站仍会先搜。
+- `alias` 是可选的中文别名，`note` 写选这个站的理由和要留意的地方。页面会自动加括号、换行。
+- `roads` 里的键优先匹配线路的固定编号，例如饭团的 `line-10`。没有编号时用站内原名，例如 `chs`。不要按按钮排序后的位置填写。新线路暂时没有说明时，页面会显示这条线的集数。
+- 自动同步只修改站点规则。片源暂时下架时可以保留它的整段说明，原名重新出现时会自动用上。新增片源即使还没写说明也能选。文件格式写错时仍可搜番，修好后重新进入播放页即可。
+
 ### 片源引擎与验证
 
 当前引擎支持 Kazumi 规则 API 10。检查规则时也会查询上游引擎等级。「设置」的红点提示有更高的引擎等级或有规则因兼容性被拦截。上游暂时不可达时显示上次查询结果。引擎能力变化需要升级服务，规则文件可独立更新。
@@ -94,7 +127,14 @@ adb shell mv /data/server/bin/media-server.new /data/server/bin/media-server
 adb shell /data/server/bin/mediactl restart
 ```
 
-仅更新网页三文件时不用重启。盒子重插硬盘后设备名和挂载点可能变化，需要重新确认 `config.json` 中的路径。
+仅更新网页三文件或片源说明时不用重启。单独更新说明时，在 `media-server/` 下执行以下命令。已有自定义说明时，请先保留自己的改动。
+
+```bash
+adb shell mkdir -p /data/server/bin/web/static
+adb push web/static/source-guide.json /data/server/bin/web/static/source-guide.json
+```
+
+盒子重插硬盘后设备名和挂载点可能变化，需要重新确认 `config.json` 中的路径。
 
 ## 救援工具箱
 

@@ -1,8 +1,6 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][ValidatePattern('^v\d+\.\d+\.\d+$')][string]$Tag,
-    [Parameter(Mandatory = $true)][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SourceCommit,
-    [Parameter(Mandatory = $true)][string]$SourceArchive,
     [Parameter(Mandatory = $true)][string]$Apk,
     [Parameter(Mandatory = $true)][int]$ApkVersionCode,
     [Parameter(Mandatory = $true)][string]$ApkVersionName,
@@ -15,24 +13,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if (!$ComponentSettings) { $ComponentSettings = Join-Path $repo 'windows\component-versions.json' }
-$archivePath = (Resolve-Path -LiteralPath $SourceArchive).ProviderPath
 $apkPath = (Resolve-Path -LiteralPath $Apk).ProviderPath
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 if ($ApkVersionCode -lt 1 -or $ApkVersionName -notmatch '^\d+\.\d+(\.\d+)?$') {
     throw 'APK 版本信息无效。'
-}
-
-# 源码包必须来自将要发布的提交，不能把工作区草稿和固定提交混用。
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [IO.Compression.ZipFile]::OpenRead($archivePath)
-try {
-    $prefix = "family-cinema-$SourceCommit/"
-    if (!$zip.GetEntry($prefix + 'media-server/main.go') -or
-        !$zip.GetEntry($prefix + 'android/app/build.gradle')) {
-        throw '源码压缩包目录与指定的提交不符。请下载该提交对应的 GitHub ZIP。'
-    }
-} finally {
-    $zip.Dispose()
 }
 
 [IO.Directory]::CreateDirectory($output) | Out-Null
@@ -46,9 +30,7 @@ $apkHash = (Get-FileHash -LiteralPath $destinationApk -Algorithm SHA256).Hash.To
 $repository = 'https://github.com/Sisyphbaous-DT-Project/family-cinema'
 $settings = [ordered]@{
     Version = $version
-    SourceCommit = $SourceCommit.ToLowerInvariant()
-    SourceSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    SourceUrl = "$repository/archive/$SourceCommit.zip"
+    SourceUrl = "$repository/archive/refs/heads/main.zip"
     ApkUrl = "$repository/releases/download/$Tag/$apkName"
     ApkSha256 = $apkHash
     ApkVersionCode = $ApkVersionCode

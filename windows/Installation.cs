@@ -46,8 +46,11 @@ namespace FamilyCinema.Setup
             {
                 Directory.CreateDirectory(work);
                 string go = PrepareGo(root, cache, work);
-                report("获取家庭影院固定版本源码");
-                string sourceZip = downloads.Get(Downloads.Github(release.SourceUrl), release.SourceSha256, cache, "家庭影院源码");
+                bool latest = string.IsNullOrEmpty(release.SourceSha256);
+                report(latest ? "从 GitHub 获取家庭影院 main 分支的最新源码" : "获取指定版本的家庭影院源码");
+                string sourceZip = latest
+                    ? downloads.GetSource(release.SourceUrl, work)
+                    : downloads.Get(Downloads.Github(release.SourceUrl), release.SourceSha256, cache, "家庭影院源码");
                 string sourceRoot = Path.Combine(work, "source");
                 downloads.Extract(sourceZip, sourceRoot);
                 string source = SingleDirectory(sourceRoot);

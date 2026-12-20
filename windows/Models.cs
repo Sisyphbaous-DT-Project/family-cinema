@@ -10,7 +10,7 @@ namespace FamilyCinema.Setup
     internal sealed class ReleaseSettings
     {
         public string Version { get; set; }
-        public string SourceCommit { get; set; }
+        // 兼容旧的自定义打包配置。默认发行包直接取 main，不填写源码摘要。
         public string SourceSha256 { get; set; }
         public string SourceUrl { get; set; }
         public string ApkUrl { get; set; }

@@ -657,6 +657,12 @@ func webRoot() string {
 // readWebFile 读前端资源：优先读磁盘 web/ 目录（改前端只推文件、不用重编二进制），
 // 磁盘上没有时回退到编译进二进制的版本，保证旧部署方式下服务照常可用。
 func readWebFile(name string) ([]byte, error) {
+	// Windows 安装器每次升级都会切换程序目录。本地片源说明留在安装目录的 data 下。
+	if dir := os.Getenv("FAMILY_CINEMA_DATA"); dir != "" && name == "static/source-guide.json" {
+		if data, err := os.ReadFile(filepath.Join(dir, "source-guide.json")); err == nil {
+			return data, nil
+		}
+	}
 	// 防路径穿越：含 .. 的请求不碰磁盘（embed 会把 .. 当普通路径段，天然安全）
 	if !strings.Contains(name, "..") {
 		if data, err := os.ReadFile(filepath.Join(webRoot(), name)); err == nil {

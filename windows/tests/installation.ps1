@@ -40,7 +40,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $panSource 'main.go'), 'Addr:         ":" + port,')
     [IO.File]::WriteAllText((Join-Path $panSource 'LICENSE'), 'fixture')
     $settings = @{
-        Version='fixture'; SourceCommit='fixture'; SourceUrl='https://github.com/example/source/archive/fixture.zip'
+        Version='fixture'; SourceUrl='https://github.com/example/source/archive/fixture.zip'
         ApkUrl='https://github.com/example/source/releases/download/fixture/app.apk'; ApkVersionCode=12; ApkVersionName='fixture'; GoVersion='1.25.5'
     }
     foreach ($package in @(@('Go','go-files'), @('Source','source-files'), @('Pansou','pan-files'))) {

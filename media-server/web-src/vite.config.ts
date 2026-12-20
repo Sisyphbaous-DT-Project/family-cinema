@@ -41,6 +41,7 @@ export default defineConfig({
     // 网盘搜索（盘搜）在同一台机器的 8888 端口，前端开发时走 /pansou-api
     proxy: {
       '/api': apiTarget,
+      '/static/source-guide.json': apiTarget,
       '/pansou-api': { target: pansouTarget, changeOrigin: true, rewrite: (p) => p.replace(/^\/pansou-api/, '') },
     },
   },

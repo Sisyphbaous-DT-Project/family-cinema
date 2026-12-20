@@ -1,5 +1,41 @@
 import type { SourceItem } from '../api/types'
 
+export interface SiteGuide {
+  alias: string
+  note: string
+  roads: Map<string, string>
+}
+
+// 说明独立于站点规则，进播放页时读取一次。说明缺失或编辑出错时照常搜番。
+export async function loadSiteGuide() {
+  const guide = new Map<string, SiteGuide>()
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 2000)
+  try {
+    const res = await fetch('/static/source-guide.json', { cache: 'no-store', signal: controller.signal })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const entries = await res.json()
+    if (!Array.isArray(entries)) throw new Error('片源说明应为数组')
+    for (const site of entries) {
+      if (typeof site?.name !== 'string' || !site.name.trim()) continue
+      const roads = new Map<string, string>()
+      for (const [key, value] of Object.entries(site.roads ?? {})) {
+        if (typeof value === 'string' && value.trim()) roads.set(key, value.trim())
+      }
+      guide.set(site.name.trim(), {
+        alias: typeof site.alias === 'string' ? site.alias.trim() : '',
+        note: typeof site.note === 'string' ? site.note.trim() : '',
+        roads,
+      })
+    }
+  } catch (e) {
+    console.warn('无法加载片源说明，沿用默认顺序', e)
+  } finally {
+    clearTimeout(timeout)
+  }
+  return guide
+}
+
 /** 归一化标题用于比较：去掉空白、标点、符号并转小写 */
 export function norm(s: string): string {
   return s.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '')

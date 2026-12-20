@@ -65,6 +65,15 @@ internal static class DownloadsTest
                 Require(log.Any(text => text.Contains("使用已校验的本地缓存")), "the verified cache hit was not reported");
                 Console.WriteLine("PASS verified cache reused without probing or downloading again");
 
+                // 同一地址对应可变分支。即使工作目录里有旧文件，也必须重新取一次。
+                int sourceBefore = fixture.Requests;
+                string source = downloads.GetSource(fixture.Url("main.zip"), root);
+                File.WriteAllText(source, "old snapshot");
+                string refreshed = downloads.GetSource(fixture.Url("main.zip"), root);
+                Require(fixture.Requests == sourceBefore + 2 && File.ReadAllBytes(refreshed).SequenceEqual(archive),
+                    "a branch update reused stale source");
+                Console.WriteLine("PASS branch archive downloaded afresh on each installation");
+
                 using (var cancel = new CancellationTokenSource())
                 {
                     string cancelledCache = Path.Combine(root, "cancelled-cache");

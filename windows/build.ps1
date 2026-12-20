@@ -53,10 +53,10 @@ try {
 $coreLibrary = Join-Path $sdkDirectory 'Microsoft.Web.WebView2.Core.dll'
 $formsLibrary = Join-Path $sdkDirectory 'Microsoft.Web.WebView2.WinForms.dll'
 $config = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($field in @('Version','SourceCommit','SourceUrl','ApkUrl','ApkVersionName','GoVersion')) {
+foreach ($field in @('Version','SourceUrl','ApkUrl','ApkVersionName','GoVersion')) {
     if (![string]$config.$field) { throw "缺少发布字段：$field" }
 }
-foreach ($field in @('SourceSha256','ApkSha256','GoSha256','PansouSha256')) {
+foreach ($field in @('ApkSha256','GoSha256','PansouSha256')) {
     if ($config.$field -notmatch '^[a-fA-F0-9]{64}$') { throw "发布校验值无效：$field" }
 }
 $outputPath = [IO.Path]::GetFullPath($Output)

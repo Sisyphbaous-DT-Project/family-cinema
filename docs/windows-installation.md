@@ -6,7 +6,7 @@
 
 界面使用与家庭影院相同的 Material 3 视觉风格，支持浅色、深色和跟随系统。页面、图标和样式内嵌于 EXE，不依赖外部网页。系统缺少微软 WebView2 Runtime 时，安装器从微软获取引导程序，验证其可信微软数字签名后准备运行环境；取消或失败不会覆盖既有家庭影院。
 
-从本仓库 Releases 下载 `family-cinema-windows-setup-版本.exe`，打开后选择程序目录和媒体目录，再选择需要的组件。首次安装需要下载 Go、源码和所选组件，并在本机编译主程序与 PanSou；不需要自行安装 Git、Go、Node.js、Java、Android SDK 或 Docker。
+从本仓库的 [Releases](https://github.com/Sisyphbaous-DT-Project/family-cinema/releases) 下载 `family-cinema-windows-setup-版本.exe`，打开后选择程序目录、媒体目录和所需组件。首次安装需要下载 Go、源码和所选组件，随后在本机编译主程序与可选的 PanSou。无需自己安装 Git、Go、Node.js、Java、Android SDK 或 Docker。
 
 PanSou 网盘搜索默认勾选，可以取消。声音转换和字幕处理是可选功能：它会在验证输出成功后替换需要转换的原片，选择前应了解现有媒体处理行为。安装过程不下载影片。
 
@@ -38,7 +38,13 @@ PanSou 网盘搜索默认勾选，可以取消。声音转换和字幕处理是�
 
 ## 下载与更新
 
-安装器会后台并行下载几个镜像中实际文件的一小段，按实际速度选择可用源，失败后自动切换备用源，并缓存近期测速结果。源码、Go 环境和 APK 都应通过发行时固定的 SHA-256 校验，镜像不能决定要执行哪个版本。
+从 v1.15.1 起，点「开始安装」或「安装 / 更新」时，安装器会从 GitHub 获取当时的 `main` 源码。即使安装器版本号没变，也能装上后来提交的网页和服务端改动。平常点击「启动」只运行已安装的程序。
+
+旧安装器仍使用打包时指定的提交。第一次升级请下载 v1.15.1 或更高版本的 EXE，选回原来的程序目录和媒体目录，点「安装 / 更新」。安卓 App 由安装器从对应的 Release 获取。以后如果发布说明要求更新安装器或手机 App，请按该版本的说明操作。
+
+想单独修改片源顺序和线路说明时，可以把 [source-guide.json](../media-server/web/static/source-guide.json) 另存到程序目录下的 `data\source-guide.json`。保存后重新打开播放页就能看到变化。更新安装会保留这份文件。移走它可以恢复随程序提供的说明。字段和示例见[片源和线路说明](deployment.md#片源和线路说明)。
+
+家庭影院源码直接从 GitHub 下载，每次重新获取。如果下载或编译失败，原有安装会保留。Go、APK 和盘搜等组件可使用镜像，安装器会按测速结果选择下载源，并复用已校验的缓存。
 
 镜像并不保证永久可用；下载失败时保留错误和日志，检查网络后重试。安装阶段能下载成功，也不代表第三方内容站在该网络下都能访问。站点访问限制和账号要求不会因为安装器而消失。
 
@@ -52,8 +58,8 @@ Android 正式包使用固定发行签名；历史调试包无法直接覆盖为
 
 安装器源码位于 `windows/`，发行打包脚本位于 `scripts/`。APK 由 Android 发布脚本生成，发行包中的版本、源码提交和校验值必须与实际产物相符。
 
-请先完成源码测试、网页构建、Windows 真正安装验证和 APK 签名验证，再发布同一个 Release。不要把本地配置、签名私钥或编译缓存作为发行附件上传。
+发布前完成源码测试、网页构建、Windows 实际安装验证和 APK 验签。请将网页构建产物和独立的片源说明一起提交。不要上传本地配置、签名私钥或编译缓存。
 
-发布者先编译 APK、提交并推送源码，再下载该提交的源码 ZIP，以免安装器引用不存在的提交。使用 `scripts/package-windows-release.ps1`，通过 `-Tag`、`-SourceCommit`、`-SourceArchive`、`-Apk`、`-ApkVersionCode`、`-ApkVersionName`、`-OutputDirectory` 传入真实发行信息。脚本读取 `windows/component-versions.json` 中的盘搜校验值和 FFmpeg 更新策略，生成内嵌校验信息的 EXE、APK 元数据与 `SHA256SUMS.txt`。默认仅打包文件，不自动提交或发布。
+使用 `scripts/package-windows-release.ps1`，传入 `-Tag`、`-Apk`、`-ApkVersionCode`、`-ApkVersionName` 和 `-OutputDirectory`。脚本使用 `main` 的分支下载地址，读取 `windows/component-versions.json` 中的盘搜校验值和 FFmpeg 更新策略，生成 EXE、APK 元数据和校验清单。安装器或配套 App 没有变化时，只需把更新提交到 `main`，已使用新版安装器的用户即可通过「安装 / 更新」获取。
 
 APK、EXE、`release-settings.json`、`app-version.json`、`SHA256SUMS.txt` 应一并上传至 `-Tag` 对应的同一个 Release。更新外部组件时，重新核实其上游版本、文件摘要与许可，再修改组件清单。

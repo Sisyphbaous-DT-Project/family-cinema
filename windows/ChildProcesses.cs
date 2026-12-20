@@ -157,7 +157,8 @@ namespace FamilyCinema.Setup
                 }
                 if (mediaRunning) { report("家庭影院已经在运行，所选组件已就绪。"); return; }
                 File.Copy(Path.Combine(root, "config.json"), Path.Combine(state.ActiveDirectory, "config.json"), true);
-                StartOne(state, "media-server", null, report); started.Add("media-server");
+                var mediaEnv = new Dictionary<string, string> { { "FAMILY_CINEMA_DATA", Path.Combine(root, "data") } };
+                StartOne(state, "media-server", mediaEnv, report); started.Add("media-server");
                 WaitHealthy("http://127.0.0.1:" + state.Options.Port + "/api/web-manifest", cancel);
                 if (state.Options.Lan)
                 {

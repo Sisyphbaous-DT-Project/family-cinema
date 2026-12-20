@@ -71,6 +71,18 @@ namespace FamilyCinema.Setup
             }
             throw new IOException(label + " 下载失败，请稍后点安装/修复重试。", last);
         }
+        // 每轮安装都重新拉取分支，不让第三方镜像或上次安装的缓存决定编译哪份源码。
+        public string GetSource(string url, string work)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri) ||
+                (uri.Scheme != Uri.UriSchemeHttps && !uri.IsLoopback))
+                throw new InvalidDataException("源码下载地址必须使用 HTTPS。");
+            string archive = Path.Combine(work, "family-cinema.zip");
+            Download(url, archive, "家庭影院源码");
+            return archive;
+        }
+
         // 只从上游的 latest 清单选择稳定分支。镜像可传输 ZIP，不参与版本和摘要选择。
         private const string FFmpegRelease = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/";
         private static readonly Regex FFmpegPackage = new Regex(

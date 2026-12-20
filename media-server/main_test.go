@@ -13,6 +13,35 @@ import (
 	"testing"
 )
 
+func TestSourceGuideReload(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FAMILY_CINEMA_DATA", dir)
+	srv := NewServer()
+	read := func() string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/static/source-guide.json", nil))
+		if w.Code != http.StatusOK || !json.Valid(w.Body.Bytes()) {
+			t.Fatalf("片源说明不可读，HTTP %d", w.Code)
+		}
+		return w.Body.String()
+	}
+	defaults := read()
+	path := filepath.Join(dir, "source-guide.json")
+	for _, data := range []string{`[{"name":"sample","note":"第一版"}]`, `[{"name":"sample","note":"修改后"}]`} {
+		writeTestFile(t, path, data)
+		if read() != data {
+			t.Fatal("没有读到刚保存的片源说明")
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if read() != defaults {
+		t.Fatal("移走自定义文件后应重新使用随程序提供的说明")
+	}
+}
+
 func TestScanLibraryGroupsFolderAsOneItem(t *testing.T) {
 	movieRoot := t.TempDir()
 	seriesRoot := t.TempDir()

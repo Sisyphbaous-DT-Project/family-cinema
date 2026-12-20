@@ -1,9 +1,7 @@
 {
-  "Version": "1.15.0",
-  "SourceCommit": "REPLACE_WITH_RELEASE_COMMIT",
-  "SourceUrl": "https://github.com/Sisyphbaous-DT-Project/family-cinema/archive/REPLACE_WITH_RELEASE_COMMIT.zip",
-  "SourceSha256": "REPLACE_WITH_SOURCE_ARCHIVE_SHA256",
-  "ApkUrl": "https://github.com/Sisyphbaous-DT-Project/family-cinema/releases/download/v1.15.0/family-cinema-android-1.15.apk",
+  "Version": "1.15.1",
+  "SourceUrl": "https://github.com/Sisyphbaous-DT-Project/family-cinema/archive/refs/heads/main.zip",
+  "ApkUrl": "https://github.com/Sisyphbaous-DT-Project/family-cinema/releases/download/v1.15.1/family-cinema-android-1.15.apk",
   "ApkSha256": "REPLACE_WITH_APK_SHA256",
   "ApkVersionCode": 16,
   "ApkVersionName": "1.15",

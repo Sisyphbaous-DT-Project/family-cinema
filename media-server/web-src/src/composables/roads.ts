@@ -13,7 +13,16 @@ const fantuan: Record<string, string> = {
 }
 const blbl: Record<string, string> = { '囧动漫': 'dyttm3u8', '线路4': 'lzm3u8', '线路3': 'ffm3u8' }
 
-function describe(site: string, road: Road) {
+function lineNote(road: Road, notes?: ReadonlyMap<string, string>) {
+  const note = (road.id && notes?.get(road.id)) || notes?.get(road.name.trim())
+  if (note) return note
+  const episodes = road.episodes
+  if (!episodes.length) return '这里还没有列出剧集，可以试试其他线路。'
+  if (episodes.length === 1) return `目前只列出了「${episodes[0].name}」，想看其他集可以换个片源。`
+  return `这条线路列了 ${episodes.length} 集，从「${episodes[0].name}」到「${episodes[episodes.length - 1].name}」。`
+}
+
+function describe(site: string, road: Road, notes?: ReadonlyMap<string, string>) {
   const name = road.name.trim()
   const code = name.toLowerCase()
   const hint = site === 'Fantuan' ? fantuan[road.id ?? ''] : site === 'blbl' ? blbl[name] : ''
@@ -29,6 +38,7 @@ function describe(site: string, road: Road) {
   else if (traditional && !/繁体/.test(name)) title = '繁体 · ' + name
   return {
     title,
+    note: offline ? '站点已经停用这条线路，请选其他线路播放。' : lineNote(road, notes),
     hint: typeof hint === 'string' && hint ? '曾用 ' + hint : '',
     warning: adSeen ? '曾见画内广告' : adRelated ? '同源广告风险' : '',
     risk: offline ? 2 : adSeen || adRelated ? 1 : 0,
@@ -55,11 +65,11 @@ export function episodeIndex(road: Road, name: string) {
 }
 
 // 排序只在载入线路时做一次，播放途中测到新码率不移动用户正在点的按钮。
-export function rankRoads(site: string, roads: Road[], previous: Record<string, Quality>) {
+export function rankRoads(site: string, roads: Road[], previous: Record<string, Quality>, notes?: ReadonlyMap<string, string>) {
   return roads.map((road, index) => {
     const key = roadKey(roads, index)
     const quality = previous[key]
-    const info = describe(site, road)
+    const info = describe(site, road, notes)
     if (roads.some((r, i) => i !== index && r.name === road.name)) {
       info.title += ' ' + (index + 1)
       info.hint = road.episodes.length + ' 集'

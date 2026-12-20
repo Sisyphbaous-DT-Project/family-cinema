@@ -199,16 +199,25 @@ function onEnded() {
               <Chip
                 v-for="st in pb.sources.value"
                 :key="st.rule.name"
+                class="source"
                 :selected="pb.sel.rule === st.rule.name"
+                :aria-pressed="pb.sel.rule === st.rule.name"
                 :loading="st.status === 'loading'"
                 :disabled="st.status !== 'loading' && !st.items.length && !st.rule.manualSearch"
                 :badge="badge(st)"
                 :title="st.error"
                 @click="pb.chooseRule(st.rule.name, true)"
-              >{{ st.rule.name }}<span v-if="st.items.length" class="accelmark">支持下载加速</span>
-                <span v-else-if="st.rule.manualSearch && st.status !== 'loading'" class="verify-label">
-                  {{ canVerify ? '去验证' : '手机验证' }}
+              >
+                <span class="source-name">
+                  {{ st.rule.name }}
+                  <span v-if="st.guide?.alias" class="alias">{{ st.guide.alias }}</span>
+                  <span v-if="!st.items.length && st.status !== 'loading'" class="state-label">
+                    <span v-if="st.rule.manualSearch" class="verify-label">{{ canVerify ? '去验证' : '手机验证' }}</span>
+                    <template v-else>{{ st.error ? '搜索失败' : '没找到这部番' }}</template>
+                  </span>
                 </span>
+                <span v-if="st.guide?.note" class="choice-note">（{{ st.guide.note }}）</span>
+                <span v-else-if="st.items.length" class="choice-note">（这里还没有片源介绍，点开可以查看线路和集数。）</span>
               </Chip>
             </div>
             <div v-if="pb.verification.waiting.value" class="note t-body-m">
@@ -241,6 +250,7 @@ function onEnded() {
                     {{ r.title }}
                     <span v-if="r.quality && (pb.sel.road !== r.index || !pb.measured.value)" class="previous">上次测得</span>
                   </span>
+                  <span class="choice-note">（{{ r.note }}）</span>
                   <span v-if="r.hint" class="road-note">{{ r.hint }}</span>
                   <span v-if="r.warning" class="road-note warning">{{ r.warning }}</span>
                   <span v-if="r.quality" class="road-note" :title="`${r.quality.width} × ${r.quality.height}`">{{ qualityText(r.quality) }}</span>
@@ -392,8 +402,7 @@ function onEnded() {
 .dlbar i { display: block; height: 100%; border-radius: 3px; background: var(--md-sys-color-primary); transition: width var(--md-dur-long) var(--md-ease-standard); }
 .dlmeta { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .dlmeta > span { min-width: 0; }
-.verify-label { margin-left: 5px; font-size: 12px; color: var(--md-sys-color-primary); }
-.accelmark { margin-left: 2px; font-size: 10px; color: var(--md-sys-color-primary); white-space: nowrap; }
+.verify-label { color: var(--md-sys-color-primary); font-weight: 600; }
 .ep.picked { background: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container); box-shadow: inset 0 0 0 2px var(--md-sys-color-primary); }
 .ep .lab { text-align: center; }
 .ep .sz { color: var(--md-sys-color-on-surface-variant); }
@@ -411,14 +420,29 @@ function onEnded() {
 .state { padding: 48px 16px; text-align: center; }
 .src, .intro { padding: 12px 16px 32px; display: flex; flex-direction: column; gap: 12px; }
 .label { margin-top: 4px; }
-.chips { display: flex; flex-wrap: wrap; gap: 8px; }
-.roads { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 152px), 1fr)); gap: 8px; }
-.roads .road { position: relative; height: auto; min-height: 40px; padding: 7px 10px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
-.road-name { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; }
+.chips, .roads { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 8px; }
+.chips .source, .roads .road {
+  position: relative;
+  align-items: flex-start;
+  min-width: 0;
+  height: auto;
+  padding: 10px 12px;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.source :deep(.label), .road :deep(.label) { min-width: 0; width: 100%; }
+.source-name, .road-name { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; font-size: 15px; font-weight: 600; line-height: 20px; }
+.source:not(:disabled) .source-name { padding-right: 3.5em; }
+.alias, .state-label, .previous { font-size: 12px; font-weight: 400; }
+.state-label { margin-left: auto; }
+.chips .source:disabled { opacity: .65; border-style: dashed; }
+.choice-note { display: block; margin-top: 4px; padding-right: .5em; text-indent: -.5em; font-size: 14px; line-height: 1.5; font-weight: 400; letter-spacing: normal; }
 .road.is-selected .road-name { padding-right: 22px; }
-.previous { color: var(--md-sys-color-on-surface-variant); font-size: 11px; font-weight: 400; }
-.road :deep(.m3-icon) { position: absolute; top: 9px; right: 8px; }
-.road-note { display: block; font-size: 12px; font-weight: 400; line-height: 17px; font-variant-numeric: tabular-nums; }
+.source :deep(.m3-icon), .source :deep(.m3-spinner), .road :deep(.m3-icon) { position: absolute; top: 11px; right: 10px; }
+.source :deep(.badge) { position: absolute; top: 11px; right: 10px; }
+.source.is-selected :deep(.badge) { right: 36px; }
+.road-note { display: inline-block; margin: 4px 10px 0 0; font-size: 12px; font-weight: 400; line-height: 17px; font-variant-numeric: tabular-nums; }
 .road-note.warning { color: var(--md-sys-color-error); }
 .item { display: flex; align-items: center; gap: 8px; padding: 12px 12px 12px 16px; border-radius: 16px; background: var(--fc-card); box-shadow: var(--fc-float); text-align: left; }
 .item:disabled { opacity: 1; }
