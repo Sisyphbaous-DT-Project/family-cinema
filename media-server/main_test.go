@@ -82,6 +82,10 @@ func TestScanLibraryGroupsFolderAsOneItem(t *testing.T) {
 
 func TestEpisodeIndexParsing(t *testing.T) {
 	cases := map[string]int{
+		"1.mp4":           1,
+		"10.mp4":          10,
+		"100.mkv":         100,
+		"2024.mp4":        0,
 		"第01集.mp4":        1,
 		"第1集.mkv":         1,
 		"第12話.mp4":        12,
@@ -90,7 +94,7 @@ func TestEpisodeIndexParsing(t *testing.T) {
 		"[07][1080p].mkv": 7,
 		"movie(2024).mp4": 0, // 4 位年份不认
 		"SomeVideo.MKV":   0,
-		"死或生5.mp4":        0, // 单独数字不认（太短易误伤）
+		"死或生5.mp4":        0, // 片名中的个位数不当集号
 	}
 	for name, want := range cases {
 		if got := parseEpisodeIndex(name); got != want {

@@ -93,10 +93,10 @@ func parseEpisodeIndex(filename string) int {
 			return n
 		}
 	}
-	// 裸数字（恰好 2 位的数字才认，避免误伤标题里的单个数字）
+	// 纯数字文件名支持 1～3 位集号，混有片名时仍只认两位裸数字，避免误判续作编号。
 	if m := reEpBare.FindStringSubmatch(name); m != nil {
 		s := m[1]
-		if len(s) == 2 {
+		if s == name || len(s) == 2 {
 			if n, err := strconv.Atoi(s); err == nil {
 				return n
 			}
