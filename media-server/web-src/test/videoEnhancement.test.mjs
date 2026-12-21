@@ -41,6 +41,30 @@ test('固定帧率和整数、小数倍数按时间均匀采样，达到目标�
   }
 })
 
+test('高刷新率不受取整误差影响，目标超过屏幕时按刷新时刻均匀取样', () => {
+  for (const [hz, mode, value] of [[120, 'fps', 120], [120, 'factor', 5], [60, 'factor', 3]]) {
+    const settings = { ...defaultFrames(), mode, [mode]: value }
+    const clock = new FrameClock()
+    const pts = []
+    let serial = 0, last = 0
+    for (let tick = 0; tick < hz * 4; tick++) {
+      const t = tick / hz
+      if (serial / 24 <= t) {
+        const slot = clock.push(570.123 + serial / 24, serial)
+        pts[slot] = serial / 24
+        serial++
+      }
+      const sample = clock.sample(570.123 + t + (tick % 2 ? 0.001 : -0.001), 1, settings, 1000 + t * 1000)
+      if (tick < hz) continue
+      assert.ok(sample)
+      const { from, to, phase } = sample
+      const at = pts[from] + (pts[to] - pts[from]) * phase
+      if (last) assert.ok(Math.abs(at - last - 1 / hz) < 0.0003)
+      last = at
+    }
+  }
+})
+
 test('掉帧、换集和跳转丢弃旧画面，损坏的设置回到默认值', () => {
   const clock = new FrameClock()
   const settings = { ...defaultFrames(), mode: 'factor' }

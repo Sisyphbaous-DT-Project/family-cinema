@@ -54,8 +54,8 @@ export function framePlayback(options: Options) {
   function draw(now: number) {
     if (!renderer) return
     const speed = video.playbackRate || 1
-    const sample = clock.sample(video.currentTime, speed, settings)
-    if (sample) {
+    const sample = clock.sample(video.currentTime, speed, settings, now)
+    if (sample && !renderer.busy()) {
       renderer.draw(sample)
       draws++
     }
@@ -86,6 +86,9 @@ export function framePlayback(options: Options) {
     if (!running) return
     if (video.readyState >= 2 && !video.seeking) {
       if (video.videoWidth !== sourceWidth || video.videoHeight !== sourceHeight) { pause(); return }
+      try {
+        if (renderer?.busy()) { schedule(); return }
+      } catch (err) { failed('motion', err); return }
       try {
         scaler?.render()
       } catch (err) { failed('sr', err); return }

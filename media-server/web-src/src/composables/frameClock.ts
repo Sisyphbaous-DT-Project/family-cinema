@@ -13,7 +13,7 @@ export interface Sample {
 }
 
 // 只保留屏幕将要用的相邻帧。每次刷新最多合成一张，不按用户输入的倍数预分配帧。
-export const FRAME_SLOTS = 4
+export const FRAME_SLOTS = 3
 
 export class FrameClock {
   private frames: Anchor[] = []
@@ -21,6 +21,9 @@ export class FrameClock {
   private origin = 0
   private lastTime = -Infinity
   private ordinal = 0
+  private lastTick = 0
+  private displayPeriod = 0
+  private playhead = 0
 
   get sourceRate() {
     return this.period ? 1 / this.period : 0
@@ -31,6 +34,8 @@ export class FrameClock {
     this.period = 0
     this.ordinal = 0
     this.lastTime = -Infinity
+    this.lastTick = 0
+    this.displayPeriod = 0
   }
 
   push(pts: number, serial: number) {
@@ -57,7 +62,7 @@ export class FrameClock {
     return settings.mode === 'factor' ? input * settings.factor : Math.max(input, settings.fps)
   }
 
-  sample(mediaTime: number, speed: number, settings: FrameSettings): Sample | undefined {
+  sample(mediaTime: number, speed: number, settings: FrameSettings, now?: number): Sample | undefined {
     const frames = this.frames
     const newest = frames[frames.length - 1]
     if (!newest) return
@@ -67,25 +72,40 @@ export class FrameClock {
       return original(newest)
     }
 
-    // 等下一张原帧到达，留少量调度余量。以媒体时间为准，忙时跳过已过期的插帧。
-    const time = Math.min(newest.pts, mediaTime - Math.min(this.period * 1.4, 0.08 * speed))
+    // 用刷新时间推进画面，逐步校准回媒体时钟，避免 currentTime 在量化边界抖动。
+    // 卡顿或跳转直接重新对齐，不在主线程补跑错过的帧。
+    const elapsed = now && this.lastTick ? (now - this.lastTick) / 1000 : 0
+    this.lastTick = now ?? 0
+    const predicted = this.playhead + elapsed * speed
+    const drift = mediaTime - predicted
+    this.playhead = elapsed > 0 && elapsed < 0.05 && Math.abs(drift) < 0.018 * speed
+      ? predicted + drift * 0.08 : mediaTime
+    if (elapsed > 0.002 && elapsed < 0.05) {
+      if (!this.displayPeriod) this.displayPeriod = elapsed
+      else this.displayPeriod += (Math.min(elapsed, this.displayPeriod * 1.25) - this.displayPeriod) * 0.1
+    }
+    // 保留一帧和少量调度余量，最多等 80 ms。三个槽位即可覆盖当前和上一对原帧。
+    const time = Math.min(newest.pts, this.playhead - Math.min(this.period * 1.2, 0.08 * speed))
     if (time <= this.lastTime || time < frames[0].pts) return
     let i = 0
     while (i + 1 < frames.length - 1 && time >= frames[i + 1].pts) i++
     let a = frames[i], b = frames[i + 1]
     let phase: number
-    if (settings.mode === 'factor') {
+    if (this.displayPeriod * this.target(settings, speed) >= 0.995) {
+      // 例如在 60 Hz 屏幕上选 72 帧，按屏幕时刻合成，避免每五次刷新跳过一个采样点。
+      phase = (time - a.pts) / (b.pts - a.pts)
+    } else if (settings.mode === 'factor') {
       // 用原帧序号做倍数的时基，23.976 等非整数片源也能保留每张原帧。
       const index = this.ordinal - frames.length + i
       const position = index + (time - a.pts) / (b.pts - a.pts)
-      const at = Math.floor(position * settings.factor) / settings.factor
+      const at = Math.floor(position * settings.factor + 1e-7) / settings.factor
       if (at < index && i === 0) return
       if (at < index) { b = a; a = frames[i - 1] }
       phase = at < index ? at - index + 1 : at - index
     } else {
       // 24 → 60 等非整数倍关系用等间隔时间点，不交替播放整段 2× / 3×。
       const step = speed / settings.fps
-      const at = this.origin + Math.floor((time - this.origin) / step) * step
+      const at = this.origin + Math.floor((time - this.origin) / step + 1e-7) * step
       if (at < frames[0].pts) return
       while (i > 0 && at < frames[i].pts) i--
       a = frames[i]
@@ -98,6 +118,8 @@ export class FrameClock {
   private emit(time: number, from: number, to: number, phase: number) {
     if (time <= this.lastTime + 0.00001) return
     this.lastTime = time
+    if (phase < 1e-6) return { from, to: from, phase: 0 }
+    if (phase > 1 - 1e-6) return { from: to, to, phase: 0 }
     return { from, to, phase }
   }
 }
