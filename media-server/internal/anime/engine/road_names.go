@@ -26,6 +26,20 @@ func roadLabels(site string, doc *html.Node, nodes []*html.Node) []Road {
 				labels[i] = Road{ID: id, Name: tabs[id]}
 			}
 		}
+	case "mifun":
+		// 同一编号在不同作品里对应的云线路会变。用标签指向的剧集链接配对，保留原分组顺序。
+		tabs := make(map[string]string)
+		for _, tab := range htmlquery.Find(doc, "//*[contains(@class,'hl-plays-from')]/a[@href]") {
+			tabs[hrefOf(tab)] = firstNonEmpty(cleanText(htmlquery.SelectAttr(tab, "alt")), tabText(tab))
+		}
+		for i, node := range nodes {
+			for _, ep := range htmlquery.Find(node, ".//a[contains(@href,'/vodplay/')]") {
+				if name := tabs[hrefOf(ep)]; name != "" {
+					labels[i].Name = name
+					break
+				}
+			}
+		}
 	case "blbl", "LMM", "mgnacg", "DM84":
 		// 这几站按标签位置切换列表，播放页 URL 中的 sid 未必等于标签序号。
 		xpath := "//div[@id='play_list']/preceding-sibling::ul[contains(@class,'play_from')]/li"

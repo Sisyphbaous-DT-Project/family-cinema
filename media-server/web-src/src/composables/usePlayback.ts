@@ -247,7 +247,9 @@ export function usePlayback(subjectId: number, subject: Ref<Subject | null>) {
       const w = playerPrefs.resume ? saved : null
       if (w && w.rule === sel.rule && w.src === item.src) {
         saved = null
-        const ri = w.roadKey ? roadOptions.value.find((o) => o.key === w.roadKey)?.index : w.road
+        // 旧版 mifun 只存了「线路 N」，首次识别站内名称时仍按原始下标续播。
+        const numbered = w.rule === 'mifun' && w.roadKey === `线路 ${w.road + 1}`
+        const ri = w.roadKey && !numbered ? roadOptions.value.find((o) => o.key === w.roadKey)?.index : w.road
         if (ri != null && r.roads[ri]) {
           const ei = w.epName ? episodeIndex(r.roads[ri], w.epName) : w.ep
           if (r.roads[ri].episodes[ei]) return playEpisode(ri, ei, w.pos, false)

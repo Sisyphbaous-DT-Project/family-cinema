@@ -8,6 +8,22 @@ import (
 	"media-server/internal/anime/rules"
 )
 
+func TestMifunRoadNames(t *testing.T) {
+	r := &rules.Rule{Name: "mifun", ChapterRoads: "//ul", ChapterResult: "//a"}
+	page := `<div class="hl-plays-from hl-tabs">
+		<a href="/vodplay/9-2-1/" alt="特快云">特快云<span>12</span></a>
+		<a href="/vodplay/9-3-1/" alt="畅享云">畅享云<span>12</span></a>
+		</div>
+		<ul><li><a href="/vodplay/9-3-1/">第01集</a></li></ul>
+		<ul><li><a href="/vodplay/9-1-1/">第01集</a></li></ul>
+		<ul><li><a href="/vodplay/9-2-1/">第01集</a></li></ul>`
+	roads, err := ParseChapters(r, []byte(page), "", "https://example.org")
+	if err != nil || len(roads) != 3 || roads[0].Name != "畅享云" || roads[1].Name != "线路 2" ||
+		roads[2].Name != "特快云" || roads[2].Episodes[0].URL != "https://example.org/vodplay/9-2-1/" {
+		t.Fatalf("应按播放链接匹配线路，缺标签时只回退对应一组: %+v %v", roads, err)
+	}
+}
+
 func TestRoadLabelsStayWithEpisodes(t *testing.T) {
 	r := &rules.Rule{Name: "AGE", ChapterRoads: "//div", ChapterResult: "//a"}
 	page := `<button data-bs-target="#b">非凡</button><button data-bs-target="#a"><span>VIP</span>西瓜</button>

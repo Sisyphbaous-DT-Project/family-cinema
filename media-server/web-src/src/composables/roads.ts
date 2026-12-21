@@ -31,6 +31,8 @@ function describe(site: string, road: Road, notes?: ReadonlyMap<string, string>)
   const offline = /已下线|已下線|已停用/.test(name)
   const adSeen = road.id === 'playlist-source-ffm3u8' || code === 'ffm3u8' || (site === 'AGE' && name === '非凡')
   const adRelated = hint === 'ffm3u8' || hint === 'ffzy'
+  // 无限云遇到过错片，快看云有时只播报错短片，非凡云和柚子云有片中插播。
+  const mifunBackup = site === 'mifun' && ['无限云', '快看云', '非凡云', '柚子云'].includes(name)
   let title = name
   if (site === 'lzizy' && code === 'liangzi') title = '量子'
   else if (site === 'lzizy' && code === 'lzm3u8') title = '量子直连'
@@ -41,7 +43,7 @@ function describe(site: string, road: Road, notes?: ReadonlyMap<string, string>)
     note: offline ? '站点已经停用这条线路，请选其他线路播放。' : lineNote(road, notes),
     hint: typeof hint === 'string' && hint ? '曾用 ' + hint : '',
     warning: adSeen ? '曾见画内广告' : adRelated ? '同源广告风险' : '',
-    risk: offline ? 2 : adSeen || adRelated ? 1 : 0,
+    risk: offline ? 2 : adSeen || adRelated || mifunBackup ? 1 : 0,
     language: simple ? 0 : traditional ? 2 : 1,
     direct: site === 'lzizy' && code === 'lzm3u8',
   }
