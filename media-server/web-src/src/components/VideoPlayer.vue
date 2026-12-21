@@ -5,6 +5,7 @@ import Hls from 'hls.js/light' // 精简版：去掉字幕/多音轨/DRM，动�
 import { acquireWakeLock, bjson, hasBridge, lockLandscape, releaseWakeLock, unlockOrientation } from '../composables/bridge'
 import { playerPrefs, videoFilter } from '../composables/playerPrefs'
 import { useSuperResolution } from '../composables/useSuperResolution'
+import { motionOK, pageTransitioning } from '../composables/motion'
 import { useSubtitles } from '../composables/useSubtitles'
 import { usePlayerGestures } from '../composables/usePlayerGestures'
 import { toast } from '../composables/snackbar'
@@ -53,6 +54,9 @@ const emit = defineEmits<{
 const stage = ref<HTMLElement>()
 const video = ref<HTMLVideoElement>()
 const srCanvas = ref<HTMLCanvasElement>()
+const motionCanvas = ref<HTMLCanvasElement>()
+const coverLeaving = ref(false)
+const framed = ref(false)
 const playing = ref(false)
 const buffering = ref(false)
 const cur = ref(0)
@@ -64,15 +68,15 @@ const showSettings = ref(false)
 const isFull = ref(false)
 const flashText = ref('') // 画面上方一闪而过的小提示（快进几秒、改了倍速）
 const {
-  mode: srMode,
-  active: srActive,
-  setMode: setSrMode,
+  controls: effects,
+  srActive, motionActive,
   sync: syncSr,
   pause: pauseSr,
   resume: resumeSr,
   stop: stopSr,
-  contextLost: onSrContextLost,
-} = useSuperResolution(video, srCanvas, () => props.seriesKey)
+  failed: effectFailed,
+} = useSuperResolution(video, srCanvas, motionCanvas, () => props.seriesKey,
+  () => !pageTransitioning.value && (!motionOK() || ((!props.cover || framed.value) && !coverLeaving.value)))
 const {
   selected: subtitle,
   selectedIndex: subtitleIndex,
@@ -91,8 +95,7 @@ let posReady = true
 
 // 封面什么时候化开：视频画面就位（第一帧或跳到上次的位置）之后；
 // 刚打开页面时至少留一会儿，让播放器的转场先落稳，再化成视频
-const framed = ref(false)
-const coverUntil = Date.now() + 900
+const coverUntil = Date.now() + (motionOK() ? 900 : 0)
 let loadSeq = 0 // 换了集就作废上一集还没到点的"化开"
 function markFramed() {
   if (framed.value) return
@@ -204,7 +207,7 @@ function applyPrefs() {
   v.playbackRate = playerPrefs.rate
   v.volume = playerPrefs.vol
   v.loop = playerPrefs.loop
-  for (const el of [v, srCanvas.value]) {
+  for (const el of [v, srCanvas.value, motionCanvas.value]) {
     if (!el) continue
     el.style.objectFit = playerPrefs.fit
     el.style.filter = videoFilter(playerPrefs)
@@ -254,7 +257,7 @@ function onVisibility() {
   if (document.hidden) {
     pauseSr()
     saveNow()
-  } else if (playing.value) {
+  } else {
     resumeSr()
   }
 }
@@ -426,7 +429,7 @@ function togglePip() {
   if (doc.pictureInPictureElement) {
     ;(document as unknown as { exitPictureInPicture: () => Promise<void> }).exitPictureInPicture().catch(() => {})
   } else {
-    if (srActive.value) toast('画中画里使用普通画质')
+    if (srActive.value || motionActive.value) toast('画中画里使用原画和原帧率')
     ;(v as unknown as { requestPictureInPicture: () => Promise<void> }).requestPictureInPicture().catch(() => {
       toast('无法进入画中画')
     })
@@ -502,6 +505,20 @@ function fmt(s: number) {
 
 const overlayMsg = computed(() => playError.value || props.message || '')
 const controlsVisible = computed(() => showControls.value || !playing.value || showSpeed.value || showSettings.value)
+const enhancementNotice = ref(false)
+let noticeTimer: ReturnType<typeof setTimeout> | undefined
+// 第一对帧到齐再展示实际片源帧率。设置面板中的调整在关掉面板后统一提示。
+watch(() => {
+  if (showSettings.value || (!srActive.value && !motionActive.value)) return ''
+  if (motionActive.value && !effects.meter) return ''
+  const f = effects.frames
+  return [props.src, effects.mode, effects.picture?.output?.width, f.mode, f.fps, f.factor].join('/')
+}, (value) => {
+  clearTimeout(noticeTimer)
+  enhancementNotice.value = Boolean(value)
+  if (value) noticeTimer = setTimeout(() => (enhancementNotice.value = false), 3600)
+})
+onBeforeUnmount(() => clearTimeout(noticeTimer))
 </script>
 
 <template>
@@ -515,18 +532,35 @@ const controlsVisible = computed(() => showControls.value || !playing.value || s
     @pointercancel="onCancel"
     @pointerleave="onLeave"
   >
-    <video ref="video" class="video" :class="{ 'sr-source': srActive }"
+    <video ref="video" class="video" :class="{ 'sr-source': srActive || motionActive }"
       playsinline webkit-playsinline preload="auto"
       @play="onPlay" @playing="playing = true; buffering = false" @pause="onPause" @loadeddata="onLoadedData"
       @waiting="buffering = true" @canplay="buffering = false" @seeking="buffering = true" @seeked="buffering = false"
       @timeupdate="onTime" @durationchange="onTime" @progress="onTime" @ended="onEnded"
       @contextmenu.prevent />
-    <canvas v-show="srActive" ref="srCanvas" class="video sr-output" @webglcontextlost.prevent="onSrContextLost" />
+    <canvas v-show="srActive && !motionActive" ref="srCanvas" class="video sr-output"
+      @webglcontextlost.prevent="effectFailed('sr', $event)" />
+    <canvas v-show="motionActive" ref="motionCanvas" class="video sr-output"
+      @webglcontextlost.prevent="effectFailed('motion', $event)" />
     <!-- 字幕独立绘制，位于超分画布之上；镜像只作用于视频，不作用于字幕 -->
     <SubtitleLayer :video="video" :subtitle="subtitle" :fit="playerPrefs.fit" :lift="controlsVisible" @error="toast($event)" />
 
+    <Transition name="enhance-fade">
+      <div v-if="enhancementNotice" class="enhance-notice" role="status">
+        <div v-if="srActive && effects.picture?.output">
+          <b>超分 · {{ effects.mode === 'quality' ? '质量' : '效率' }}</b>
+          <span>{{ effects.picture.source.height }}p → {{ effects.picture.source.height === effects.picture.output.height ? '原尺寸修复' : effects.picture.output.height + 'p' }}</span>
+        </div>
+        <div v-if="motionActive && effects.meter">
+          <b>插帧 · {{ effects.frames.mode === 'fps' ? '指定帧率' : effects.frames.factor + '×' }}</b>
+          <span>{{ Math.round(effects.sourceRate || effects.meter.input) }} → 目标 {{ Number(effects.meter.target.toFixed(1)) }} 帧/秒</span>
+        </div>
+      </div>
+    </Transition>
+
     <!-- 封面：视频画面出来前先铺着，出来后慢慢化开 -->
-    <Transition name="vcover">
+    <Transition name="vcover" @before-leave="coverLeaving = true"
+      @after-leave="coverLeaving = false" @leave-cancelled="coverLeaving = false">
       <div v-if="cover && !framed" class="vcover">
         <div class="vc-bg" :style="coverBg" />
         <img class="vc-poster" :src="cover" alt="" />
@@ -625,10 +659,9 @@ const controlsVisible = computed(() => showControls.value || !playing.value || s
       <PlayerSettings
         v-if="showSettings"
         :floating="!isFull"
-        :sr-mode="srMode"
+        :effects="effects"
         :subtitles="subtitleOptions"
         :subtitle-index="subtitleIndex"
-        @update:sr-mode="setSrMode"
         @update:subtitle-index="setSubtitle"
         @reset:subtitle="resetSubtitle"
         @close="showSettings = false"
@@ -655,6 +688,16 @@ const controlsVisible = computed(() => showControls.value || !playing.value || s
 .vcover-leave-to { opacity: 0; }
 .vcover-leave-to .vc-poster { transform: translateX(-50%) scale(1.08); opacity: 0; }
 .sr-output { pointer-events: none; }
+.enhance-notice {
+  position: absolute; z-index: 3; left: max(12px, var(--safe-left, 0px)); top: min(58px, 27%);
+  display: grid; gap: 5px; padding: 9px 12px; border-radius: 12px; pointer-events: none;
+  background: rgb(12 18 19 / 82%); color: #fff; font-size: 13px; font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 12%);
+}
+.enhance-notice div { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+.enhance-notice b { color: #a1efd0; font-weight: 600; }
+.enhance-fade-enter-active, .enhance-fade-leave-active { transition: opacity 200ms ease; }
+.enhance-fade-enter-from, .enhance-fade-leave-to { opacity: 0; }
 .grow { flex: 1; min-width: 0; }
 
 .center-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; pointer-events: none; text-align: center; padding: 0 24px; }

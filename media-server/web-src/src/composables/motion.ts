@@ -8,7 +8,7 @@
  * - 新页面要等数据才能画出落点时，在 setup 里调 holdTransition(promise)，最多等 HOLD_MAX 毫秒
  * - 不支持的浏览器（老手机内核）或系统开了"减少动画"：不走这里，App.vue 的 <Transition> 用 CSS 动画兜底
  */
-import { nextTick } from 'vue'
+import { nextTick, ref } from 'vue'
 import type { RouteLocationNormalized, Router } from 'vue-router'
 
 /** 带一点回弹的弹簧（阻尼比 0.7，过冲约 4.6%），与 motion.css 的 --ease-spring 一致 */
@@ -35,6 +35,22 @@ export const useViewTransition =
 
 /** 给页面里的小动作用：系统开了"减少动画"就不放 */
 export const motionOK = () => !reducedMotion()
+
+// 给播放器等重绘成本较高的组件使用。视图过渡结束前不启动 GPU 特效。
+export const pageTransitioning = ref(false)
+let enteringPage: Element | null = null
+
+export function beginPageEnter(el: Element) {
+  if (useViewTransition || !motionOK()) return
+  enteringPage = el
+  pageTransitioning.value = true
+}
+
+export function endPageEnter(el: Element) {
+  if (enteringPage !== el) return
+  enteringPage = null
+  pageTransitioning.value = false
+}
 
 const HOLD_MAX = 320 // 新页面最多让换页等这么久（毫秒），等不到就先换，落点出来后自然淡入
 const IMG_WAIT = 160 // 落点是图片时等它解码好的上限
@@ -183,6 +199,7 @@ export function installViewTransitions(router: Router) {
         setTimeout(r, 800) // 保险：导航卡住也不让画面一直定格
       })
       let vt: ViewTransition
+      pageTransitioning.value = true
       try {
         vt = document.startViewTransition(async () => {
           capturing = true
@@ -206,13 +223,17 @@ export function installViewTransitions(router: Router) {
         })
       } catch {
         capturing = false
+        pageTransitioning.value = false
         proceed()
         clearFrame()
         return
       }
-      vt.finished.finally(() => {
-        if (seq === mine) clearFrame()
-      })
+      const finish = () => {
+        if (seq !== mine) return
+        pageTransitioning.value = false
+        clearFrame()
+      }
+      void vt.finished.then(finish, finish)
     })
   })
 }

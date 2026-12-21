@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import NavBar from './components/m3/NavBar.vue'
 import Snackbar from './components/m3/Snackbar.vue'
 import { transitionName } from './navState'
-import { useViewTransition } from './composables/motion'
+import { beginPageEnter, endPageEnter, useViewTransition } from './composables/motion'
 import { watchAppUpdate } from './composables/appUpdate'
 import { refreshFollows } from './composables/follows'
 
@@ -28,7 +28,8 @@ onMounted(() => {
   <div class="shell">
     <router-view v-slot="{ Component, route: r }">
       <!-- 支持视图过渡时换页动画交给它（composables/motion.ts），这里只管切组件，旧页面立刻下场 -->
-      <Transition :name="transitionName" :css="!useViewTransition">
+      <Transition :name="transitionName" :css="!useViewTransition"
+        @before-enter="beginPageEnter" @after-enter="endPageEnter" @enter-cancelled="endPageEnter">
         <KeepAlive include="LibraryView,HomeView,TimelineView,SearchView">
           <component :is="Component" :key="r.path" />
         </KeepAlive>

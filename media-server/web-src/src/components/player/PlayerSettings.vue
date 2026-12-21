@@ -3,22 +3,22 @@
 //  - floating（不全屏）：搬到 body，悬浮在屏幕正中间，和 App 其它卡片一个颜色（播放器框太小，关在里面会被切掉）
 //  - 全屏：必须留在播放器 .stage 里面（全屏时只显示 .stage 里的东西），深色半透明，悬浮在画面右边
 import { playerPrefs, resetPlayerPrefs, type PlayerPrefs } from '../../composables/playerPrefs'
-import type { SuperResolutionMode } from '../../composables/useSuperResolution'
+import type { EnhancementControls } from '../../composables/useSuperResolution'
+import EnhancementSettings from './EnhancementSettings.vue'
 import type { SubtitleOption } from '../../composables/useSubtitles'
 import { toast } from '../../composables/snackbar'
 import Switch from '../m3/Switch.vue'
 import IconButton from '../m3/IconButton.vue'
 
-defineProps<{
+const props = defineProps<{
   floating?: boolean
-  srMode: SuperResolutionMode
+  effects: EnhancementControls
   subtitles?: SubtitleOption[]
   subtitleIndex?: number
 }>()
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'pip'): void
-  (e: 'update:srMode', mode: SuperResolutionMode): void
   (e: 'update:subtitleIndex', index: number): void
   (e: 'reset:subtitle'): void
 }>()
@@ -29,16 +29,11 @@ const FITS: { value: PlayerPrefs['fit']; label: string }[] = [
   { value: 'cover', label: '填充裁切' },
   { value: 'fill', label: '拉伸铺满' },
 ]
-const SR_MODES: { value: SuperResolutionMode; label: string }[] = [
-  { value: 'off', label: '关闭' },
-  { value: 'efficiency', label: '效率' },
-  { value: 'quality', label: '质量' },
-]
 const canPip = typeof document !== 'undefined' && 'pictureInPictureEnabled' in document && document.pictureInPictureEnabled
 
 function reset() {
   resetPlayerPrefs()
-  emit('update:srMode', 'off')
+  props.effects.reset()
   emit('reset:subtitle')
   toast('已恢复默认设置')
 }
@@ -82,21 +77,7 @@ function reset() {
           </div>
         </div>
 
-        <div class="group">
-          <div class="glabel t-label-l">超分辨率</div>
-          <div class="chips">
-            <button
-              v-for="s in SR_MODES"
-              :key="s.value"
-              v-ripple
-              class="chip t-label-l"
-              :class="{ on: srMode === s.value }"
-              type="button"
-              @click="emit('update:srMode', s.value)"
-            >{{ s.label }}</button>
-          </div>
-          <div class="srhint t-body-s">只记住这部片子的选择。低清番剧效果更明显；卡顿就换效率或关闭。</div>
-        </div>
+        <EnhancementSettings :effects="effects" />
 
         <div v-if="subtitles?.length" class="group">
           <div class="glabel t-label-l">字幕</div>
