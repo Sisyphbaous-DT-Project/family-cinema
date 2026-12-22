@@ -26,7 +26,10 @@ test('缩小窗口自动退回修复，手动目标保持比例，1080p 不再�
 })
 
 test('固定帧率和整数、小数倍数按时间均匀采样，达到目标时保留原帧', () => {
-  for (const [mode, value, expected] of [['fps', 60, 60], ['factor', 3, 72], ['factor', 2.5, 60], ['fps', 120, 120], ['fps', 20, 24]]) {
+  for (const [mode, value, expected] of [
+    ['fps', 20, 24], ['fps', 30, 30], ['fps', 60, 60], ['fps', 90, 90], ['fps', 120, 120],
+    ['factor', 2, 48], ['factor', 2.5, 60], ['factor', 3, 72], ['factor', 4, 96], ['factor', 5, 120],
+  ]) {
     const clock = new FrameClock()
     const settings = { ...defaultFrames(), mode, [mode]: value }
     let count = 0
@@ -63,6 +66,60 @@ test('高刷新率不受取整误差影响，目标超过屏幕时按刷新时�
       last = at
     }
   }
+})
+
+test('慢放或视频回调持续早到、晚到时，不跳过两张原画之间的采样点', () => {
+  for (const [fps, hz, speed, offset, mode, value] of [
+    [24000 / 1001, 100, 0.5, 0, 'fps', 90],
+    [24, 144, 1, 0.030, 'factor', 4],
+    [30, 144, 1, -0.030, 'fps', 60],
+  ]) {
+    const clock = new FrameClock()
+    const settings = { ...defaultFrames(), mode, [mode]: value }
+    const target = mode === 'fps' ? value : fps * speed * value
+    const pts = []
+    let serial = 0, last, count = 0
+    for (let tick = 0; tick < hz * 7; tick++) {
+      const t = tick / hz
+      if (serial / fps <= (t - offset) * speed) {
+        const time = serial / fps
+        pts[clock.push(time, serial++)] = time
+      }
+      const sample = clock.sample(t * speed, speed, settings, 1000 + t * 1000)
+      if (!sample || tick < hz) continue
+      const { from, to, phase } = sample
+      const at = pts[from] + (pts[to] - pts[from]) * phase
+      if (last != null) assert.ok(Math.abs(at - last - speed / target) < 1e-6)
+      assert.ok(t * speed - at <= 0.08 + speed / target)
+      last = at
+      count++
+    }
+    assert.ok(Math.abs(count - 6 * target) <= 1)
+  }
+})
+
+test('加速时区分连续回调跨两格和回调断序', () => {
+  const clock = new FrameClock()
+  const settings = { ...defaultFrames(), mode: 'factor', factor: 3 }
+  const pts = []
+  let serial = 0, last, count = 0
+  for (let tick = 0; tick < 144 * 4; tick++) {
+    const t = tick / 144
+    if (tick % 6 === 0) {
+      const ptsNow = Math.floor(serial * 1.5) / 24
+      pts[clock.push(ptsNow, serial++, 1.5)] = ptsNow
+    }
+    const sample = clock.sample(t * 1.5, 1.5, settings, 1000 + t * 1000)
+    if (!sample || tick < 144) continue
+    const { from, to, phase } = sample
+    const at = pts[from] + (pts[to] - pts[from]) * phase
+    if (last != null) assert.ok(Math.abs(at - last - 1 / 72) < 1e-6)
+    last = at
+    count++
+  }
+  assert.ok(Math.abs(count - 3 * 108) <= 1)
+  clock.push(6, serial + 1, 1.5)
+  assert.equal(clock.sourceRate, 0)
 })
 
 test('掉帧、换集和跳转丢弃旧画面，损坏的设置回到默认值', () => {

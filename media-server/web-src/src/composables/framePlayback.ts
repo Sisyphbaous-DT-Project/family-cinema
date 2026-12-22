@@ -94,7 +94,7 @@ export function framePlayback(options: Options) {
       } catch (err) { failed('sr', err); return }
       if (renderer && metadata) {
         try {
-          const slot = clock.push(metadata.mediaTime, metadata.presentedFrames)
+          const slot = clock.push(metadata.mediaTime, metadata.presentedFrames, video.playbackRate)
           renderer.capture(scaler ? sr : video, slot)
           if (displayRequest == null) display(now)
         } catch (err) { failed('motion', err); return }

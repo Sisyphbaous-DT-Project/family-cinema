@@ -12,311 +12,401 @@ void main() {
   gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
 }`
 
-// 运动纹理使用 RGBA8。前两通道记录半像素位移，后两通道是补偿后的残差和原始帧差。
-const motion = `
+// 只用 WebGL2 核心的 RGBA8。稀疏场用两通道，精细场再用 BA 存小数，解码与双线性插值可交换。
+const fragment = header + `
 uniform vec2 unit;
 uniform sampler2D earlier, later;
-vec2 unpackV(vec4 v) { return (v.xy * 255.0 - 128.0) * 0.5; }
-vec2 packV(vec2 v) { return (128.0 + v * 2.0) / 255.0; }
-float distanceRGB(vec3 v) { return dot(abs(v), vec3(0.25, 0.6, 0.15)); }
-`
-const fragment = header + motion + `
 in vec2 uv;
 out vec4 color;
+float distanceRGB(vec3 v) { return dot(abs(v), vec3(0.25, 0.6, 0.15)); }
+vec2 packV(vec2 v) { return (128.0 + v * 0.5) / 255.0; }
+vec2 unpackV(vec4 v) { return (v.xy * 255.0 - 128.0) * 2.0; }
+vec4 encode(vec2 v) {
+  vec2 z = clamp(v * 0.5 + 128.0, 0.0, 255.0);
+  return vec4(floor(z) / 255.0, fract(z));
+}
+vec2 decode(vec4 v) { return unpackV(v) + v.zw * 2.0; }
 `
 
-// 每个方向各自从真实图像出发，粗层找大位移，细层尝试父块和相邻块的预测。
-export const estimate = fragment + `
-uniform sampler2D parent;
-uniform float stride, lod;
+// 粗搜允许跨过大片背景，细搜还要在零附近重找一次，防止栅栏等周期纹理错开一格。
+const cameraSearch = fragment + `
+uniform sampler2D camera;
 uniform bool coarse;
-vec3 blockRGB[9];
+vec2 offsetAt(vec2 cell) {
+  if (coarse) return (cell - vec2(14, 9)) * 16.0;
+  if (cell.x >= 23.0) return cell - vec2(47, 11);
+  return cell - vec2(11) + decode(texelFetch(camera, ivec2(0), 0));
+}
+float score(vec4 v) { return (v.w * 255.0 + v.z) / 1024.0; }
+`
+
+export const sweep = cameraSearch + `
+uniform float lod;
+void main() {
+  vec2 cell = floor(gl_FragCoord.xy);
+  vec2 d = offsetAt(cell);
+  float error = 0.0, outliers = 0.0, weight = 0.0;
+  for (int i = 0; i < 168; i++) {
+    // 确定性散点，避免等距采样恰好都落在相同的纹理相位。
+    vec2 p = fract((float(i) + 0.5) * vec2(0.754877666, 0.569840291));
+    vec2 a = p - d * unit * 0.5, b = p + d * unit * 0.5;
+    vec2 bounds = min(min(a, b), 1.0 - max(a, b));
+    float valid = step(0.0, min(bounds.x, bounds.y));
+    float cost = distanceRGB(textureLod(earlier, a, lod).rgb - textureLod(later, b, lod).rgb);
+    weight += valid;
+    error += min(0.14, cost) * valid;
+    outliers += smoothstep(0.008, 0.08, cost) * valid;
+  }
+  float loss = weight < 64.0 ? 0.225 : (error + 0.04 * outliers) / weight + 0.000004 * length(d);
+  color = vec4(cell / 255.0, fract(1024.0 * loss), floor(1024.0 * loss) / 255.0);
+}`
+
+export const selectPan = cameraSearch + `
+uniform sampler2D parent;
+void main() {
+  int row = int(gl_FragCoord.y);
+  vec4 best = texelFetch(parent, ivec2(0, row), 0);
+  for (int i = 1; i < textureSize(parent, 0).x; i++) {
+    vec4 sampleCost = texelFetch(parent, ivec2(i, row), 0);
+    if (score(sampleCost) < score(best)) best = sampleCost;
+  }
+  color = best;
+}`
+
+// 第一个像素是全局位移。第二个记录亮度相关性、原始变化量、平移支持度、平坦区域占比或闪光标志。
+export const globalMotion = cameraSearch + `
+uniform sampler2D parent, forwardField;
+uniform float lod;
+void main() {
+  vec4 best = texelFetch(parent, ivec2(0), 0);
+  for (int i = 1; i < textureSize(parent, 0).y; i++) {
+    vec4 row = texelFetch(parent, ivec2(0, i), 0);
+    if (score(row) < score(best)) best = row;
+  }
+  float zero = score(texelFetch(forwardField, coarse ? ivec2(14, 9) : ivec2(47, 11), 0));
+  vec2 pan = score(best) < zero * 0.94 ? offsetAt(round(best.xy * 255.0)) : vec2(0);
+  if (gl_FragCoord.x < 1.0) { color = encode(pan); return; }
+
+  vec2 mean = vec2(0), square = vec2(0);
+  float flatArea = 0.0, product = 0.0, total = 0.0, cost = 0.0;
+  float raw = 0.0, fixedCount = 0.0, moved = 0.0;
+  for (int i = 0; i < 180; i++) {
+    vec2 p = fract((float(i) + 0.5) * vec2(0.410214, 0.7320508));
+    vec2 q = p + pan * unit;
+    vec3 a = textureLod(earlier, p, lod).rgb;
+    vec3 b = textureLod(later, p, lod).rgb;
+    vec2 luma = vec2(distanceRGB(a), distanceRGB(b));
+    mean += luma;
+    square += luma * luma;
+    product += luma.x * luma.y;
+    vec3 x = textureLod(earlier, p + vec2(unit.x * 3.0, 0), lod).rgb;
+    vec3 y = textureLod(earlier, p + vec2(0, unit.y * 3.0), lod).rgb;
+    flatArea += 1.0 - smoothstep(0.01, 0.04, max(distanceRGB(a - x), distanceRGB(a - y)));
+    float diff = distanceRGB(a - b);
+    raw += diff;
+    if (min(q.x, q.y) > 0.005 && max(q.x, q.y) < 0.995) {
+      float gap = distanceRGB(a - textureLod(later, q, lod).rgb);
+      cost += min(0.15, gap);
+      moved += float(gap < 0.012 && diff > 0.022);
+      fixedCount += float(gap > 0.035 && diff < 0.008);
+      total++;
+    }
+  }
+  mean /= 180.0;
+  vec2 variance = max(vec2(0), square / 180.0 - mean * mean);
+  float corr = (product / 180.0 - mean.x * mean.y) / sqrt(max(1e-9, variance.x * variance.y));
+  float gap = cost / max(1.0, total);
+  raw /= 180.0;
+  float fit = gap < 0.0015 && raw > 0.003 && length(pan) > 0.5 ? 1.0 : 0.0;
+  if (gap < 0.014 && moved > total * 0.33 && fixedCount < total * 0.25) fit = max(fit, 0.6);
+  bool flash = corr > 0.992 && raw > 0.008 && gap > raw * 0.55 && variance.x * variance.y > 1e-8;
+  color = vec4(corr, min(1.0, raw * 3.0), fit, flash ? 1.0 : 0.9 * flatArea / 180.0);
+}`
+
+const motion = fragment + `
+uniform sampler2D camera;
+bool simplePair() {
+  vec4 scene = texelFetch(camera, ivec2(1, 0), 0);
+  return scene.b > 0.9 || scene.a > 0.95;
+}
+`
+
+// 两张原画各自寻找能定位的轮廓。空白区域即使恰好颜色相同也不提供可靠的跟踪点。
+export const track = motion + `
+uniform float lod, stride;
+vec3 mark[9];
 vec2 taps[9];
 float cost(vec2 v) {
-  vec2 q = uv + unit * v;
-  float error = 0.0;
-  for (int i = 0; i < 9; i++) {
-    float d = distanceRGB(blockRGB[i] - textureLod(later, q + taps[i], lod).rgb);
-    error += min(d, 0.32) * (i == 4 ? 3.0 : 1.0);
+  vec2 p = uv + v * unit;
+  if (min(p.x, p.y) < 0.0 || max(p.x, p.y) > 1.0) return 1.0;
+  float sum = 0.0;
+  for (int j = 0; j < 9; j++) {
+    vec3 q = textureLod(later, p + taps[j], lod).rgb;
+    sum += min(0.36, distanceRGB(q - mark[j]));
   }
-  return error / 11.0;
+  return sum / 9.0;
 }
-vec2 best, prior;
-float score, residual;
-void consider(vec2 candidate) {
-  float err = cost(candidate);
-  float penalty = 0.00006 * length(candidate) / stride
-    + min(0.011, 0.0016 * length(candidate - prior) / stride);
-  if (err + penalty < score) {
-    residual = err;
-    score = err + penalty;
-    best = candidate;
+vec2 best;
+float low, error;
+void consider(vec2 v, float penalty) {
+  float loss = cost(v);
+  if (loss + penalty < low) {
+    low = loss + penalty;
+    best = v;
+    error = loss;
   }
 }
 void main() {
+  if (simplePair()) { color = vec4(0); return; }
+  vec2 pan = decode(texelFetch(camera, ivec2(0), 0)) * stride;
+  vec3 avg = vec3(0);
   for (int i = 0; i < 9; i++) {
-    taps[i] = vec2(i % 3 - 1, i / 3 - 1) * unit * stride * 1.75;
-    blockRGB[i] = textureLod(earlier, uv + taps[i], lod).rgb;
+    taps[i] = vec2(i % 3 - 1, i / 3 - 1) * unit * 13.0;
+    mark[i] = textureLod(earlier, uv + taps[i], lod).rgb;
+    avg += mark[i] / 9.0;
   }
+  float contrast = 0.0;
+  for (int i = 0; i < 9; i++) contrast += distanceRGB(mark[i] - avg) / 9.0;
   float raw = cost(vec2(0));
   best = vec2(0);
-  prior = vec2(0);
-  residual = raw;
-  score = raw;
-  if (coarse) {
-    if (raw > 0.002) {
-      for (int y = -5; y <= 5; y++)
-        for (int x = -5; x <= 5; x++)
-          consider(vec2(x, y) * stride);
+  low = error = raw;
+  if (contrast > 0.006 && raw > 0.002) {
+    consider(pan, 0.0);
+    for (int y = -5; y <= 5; y++) for (int x = -7; x <= 7; x++) {
+      vec2 v = vec2(x, y) * 12.0;
+      consider(v, 0.000055 * length(v));
     }
-  } else {
-    vec2 dims = vec2(textureSize(parent, 0));
-    vec2 cell = (floor(uv * dims) + 0.5) / dims;
-    vec2 delta = sign(uv - cell) / dims;
-    prior = unpackV(textureLod(parent, cell, 0.0));
-    score = 1.0;
-    consider(prior);
-    if (score > 0.0015) {
-      consider(vec2(0));
-      consider(unpackV(textureLod(parent, cell + vec2(delta.x, 0), 0.0)));
-      consider(unpackV(textureLod(parent, cell + vec2(0, delta.y), 0.0)));
-      consider(unpackV(textureLod(parent, cell + delta, 0.0)));
+    for (int k = 0; k < 2; k++) {
       vec2 center = best;
-      for (int y = -1; y <= 1; y++)
-        for (int x = -1; x <= 1; x++)
-          if (x != 0 || y != 0) consider(center + vec2(x, y) * stride);
-    }
-    // 周期纹理容易在相邻窗格中误匹配，只对残差偏大的中层块扩大轴向搜索。
-    if (stride == 2.0 && raw > 0.045 && residual > 0.018) {
-      for (int i = -5; i <= 5; i++) {
-        consider(vec2(float(i) * 6.0, 0));
-        consider(vec2(0, float(i) * 6.0));
-      }
-    }
-    if (stride == 1.0 && residual > 0.001) {
-      vec2 center = best;
-      consider(center + vec2(0.5, 0));
-      consider(center - vec2(0.5, 0));
-      consider(center + vec2(0, 0.5));
-      consider(center - vec2(0, 0.5));
-      if (residual > 0.005) {
-        consider(center + vec2(0.5, 0.5));
-        consider(center + vec2(-0.5, 0.5));
-        consider(center + vec2(0.5, -0.5));
-        consider(center - vec2(0.5, 0.5));
+      for (int i = 0; i < 9; i++) {
+        vec2 v = center + vec2(i % 3 - 1, i / 3 - 1) * (k == 0 ? 4.0 : 2.0);
+        consider(v, 0.000055 * length(v));
       }
     }
   }
-  color = vec4(packV(best), residual * 3.0, raw * 3.0);
+  float confidence = smoothstep(0.005, 0.07, contrast) * (1.0 - smoothstep(0.12, 0.74, error / max(0.02, contrast)));
+  color = vec4(packV(best), confidence, smoothstep(0.006, 0.07, raw - error));
 }`
 
-// 把两个方向的运动投影到当前时刻。每个块携带一个完整位移，重叠处按一致性择优。
-export const project = header + motion + `
+// 在中间时刻汇集两端的跟踪点。加权最小二乘拟合平移和旋转，分歧大的区域只作弱提示。
+export const align = motion + `
 uniform sampler2D forwardField, reverseField;
-uniform float phase;
-flat out vec4 data;
-flat out float penalty;
-void main() {
-  ivec2 dims = textureSize(forwardField, 0);
-  int index = gl_VertexID / 2;
-  ivec2 cell = ivec2(index % dims.x, index / dims.x);
-  vec2 pos = (vec2(cell) + 0.5) / vec2(dims);
-  bool backward = gl_VertexID % 2 == 1;
-  vec4 field = backward ? texelFetch(reverseField, cell, 0) : texelFetch(forwardField, cell, 0);
-  vec2 v = unpackV(field);
-  vec2 end = pos + v * unit;
-  vec4 other = backward ? textureLod(forwardField, end, 0.0) : textureLod(reverseField, end, 0.0);
-  float fb = length(v + unpackV(other));
-  float err = field.b + 0.45 * other.b;
-  float moving = smoothstep(0.004, 0.06, field.a - field.b);
-  float bad = min(1.0, err * 2.0 + fb * 0.1);
-  float t = backward ? 1.0 - phase : phase;
-  penalty = 0.29 + 0.42 * bad - 0.21 * moving + 0.03 * t;
-  data = vec4(packV(backward ? -v : v), bad, 1.0);
-  gl_Position = vec4((pos + t * v * unit) * 2.0 - 1.0, 0.0, 1.0);
-  gl_PointSize = 7.0;
-}`
-
-export const coverage = header + `
-flat in vec4 data;
-flat in float penalty;
-out vec4 color;
-void main() {
-  vec2 r = gl_PointCoord - 0.5;
-  gl_FragDepth = min(0.999, penalty + dot(r, r) * 0.95);
-  color = data;
-}`
-
-// 在运动场中找占多数的实际位移，作为平移镜头的候选。弱纹理和静止块不参与投票。
-export const tally = fragment + `
-uniform sampler2D forwardField;
-vec4 vote(vec2 p) {
-  return texelFetch(forwardField, ivec2(p * vec2(textureSize(forwardField, 0))), 0);
+vec2 sumV = vec2(0), sumP = vec2(0);
+float radius2 = 0.0, spin = 0.0, weight = 0.0, moving = 0.0, square = 0.0;
+void vote(vec4 f, vec2 p, float direction) {
+  vec2 v = unpackV(f);
+  vec2 d = (p - uv) / unit + 0.5 * v;
+  float w = exp(-dot(d, d) / (2.0 * 29.0 * 29.0)) * f.b * (0.23 + 0.77 * f.a);
+  v *= direction;
+  moving += w * f.a;
+  sumV += v * w;
+  square += dot(v, v) * w;
+  sumP += d * w;
+  radius2 += dot(d, d) * w;
+  spin += (d.x * v.y - d.y * v.x) * w;
+  weight += w;
 }
 void main() {
-  int i = int(gl_FragCoord.x);
-  vec4 proposal = vote((vec2(i % 16, i / 16) + 0.5) / vec2(16, 9));
-  vec2 v = unpackV(proposal);
-  float support = 0.0, total = 0.0;
-  for (int j = 0; j < 144; j++) {
-    vec4 f = vote((vec2(j % 16, j / 16) + 0.5) / vec2(16, 9));
-    float weight = smoothstep(0.005, 0.05, f.a - f.b);
-    vec2 diff = v - unpackV(f);
-    support += weight * (1.0 - smoothstep(0.01, 1.1, dot(diff, diff)));
-    total += weight;
-  }
-  color = vec4(proposal.xy, support / max(3.0, total), total / 144.0);
-}`
-
-// 第一个像素保留得票最多的运动，第二个统计亮度相关性、亮度变化、双向不一致率和对比度。
-// 帧差大但结构相同可能是闪光，两个画面亮度接近也可能已经换了镜头。
-export const dominant = fragment + `
-uniform sampler2D parent, forwardField, reverseField;
-void main() {
-  if (gl_FragCoord.x > 1.0) {
-    vec2 mean = vec2(0), square = vec2(0);
-    float product = 0.0, inconsistent = 0.0;
-    float lod = log2(unit.x * float(textureSize(earlier, 0).x)) + 1.0;
-    for (int i = 0; i < 80; i++) {
-      vec2 p = (vec2(i % 10, i / 10) + 0.5) / vec2(10, 8);
-      vec2 luma = vec2(distanceRGB(textureLod(earlier, p, lod).rgb), distanceRGB(textureLod(later, p, lod).rgb));
-      mean += luma;
-      square += luma * luma;
-      product += luma.x * luma.y;
-      vec2 v = unpackV(texelFetch(forwardField, ivec2(p * vec2(textureSize(forwardField, 0))), 0));
-      vec2 back = unpackV(textureLod(reverseField, p + unit * v, 0.0));
-      inconsistent += smoothstep(1.5, 5.0, length(v + back));
-    }
-    mean /= 80.0;
-    vec2 variance = max(vec2(0), square / 80.0 - mean * mean);
-    float corr = (product / 80.0 - mean.x * mean.y) / sqrt(max(1e-9, variance.x * variance.y));
-    color = vec4(corr, abs(mean.x - mean.y), inconsistent / 80.0, min(1.0, min(variance.x, variance.y) * 64.0));
-    return;
-  }
-  vec4 winner = vec4(packV(vec2(0)), 0, 0);
-  for (int i = 0; i < 144; i++) {
-    vec4 f = texelFetch(parent, ivec2(i, 0), 0);
-    if (f.b > winner.b) winner = f;
-  }
-  color = winner;
-}`
-
-// 父块有时会把前景的一小部分错分给背景。按周围可信运动投票，选一条实际轨迹，避免把两个方向平均成弯曲的边缘。
-export const consensus = fragment + `
-uniform sampler2D forwardField, reverseField;
-void main() {
-  vec2 v[25];
-  float w[25];
-  float total = 0.0;
+  if (simplePair()) { color = vec4(0); return; }
   ivec2 dims = textureSize(forwardField, 0);
-  for (int i = 0; i < 25; i++) {
-    ivec2 offset = ivec2(i % 5 - 2, i / 5 - 2);
-    ivec2 p = clamp(ivec2(uv * vec2(dims)) + offset * 2, ivec2(0), dims - 1);
-    vec4 f = texelFetch(forwardField, p, 0);
-    vec4 b = texelFetch(reverseField, p, 0);
-    float cf = max(0.0, f.a - f.b * 1.5);
-    float cb = max(0.0, b.a - b.b * 1.5);
-    v[i] = cf > cb ? unpackV(f) : -unpackV(b);
-    w[i] = smoothstep(0.005, 0.16, max(cf, cb));
-    total += w[i];
+  ivec2 center = ivec2(uv * vec2(dims));
+  for (int i = -4; i <= 4; i++) for (int j = -4; j <= 4; j++) {
+    ivec2 q = center + ivec2(i, j);
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, dims))) continue;
+    vec2 p = (vec2(q) + 0.5) / vec2(dims);
+    vote(texelFetch(forwardField, q, 0), p, 1.0);
+    vote(texelFetch(reverseField, q, 0), p, -1.0);
   }
-  vec2 winner = vec2(0);
-  float peak = 0.0;
-  for (int i = 0; i < 25; i += 2) {
-    if (w[i] < 0.1) continue;
-    float support = 0.0;
-    for (int j = 0; j < 25; j++) {
-      vec2 d = v[i] - v[j];
-      support += w[j] * (1.0 - smoothstep(0.1, 2.5, dot(d, d)));
-    }
-    if (support > peak) {
-      peak = support;
-      winner = v[i];
-    }
-  }
-  color = vec4(packV(winner), peak / max(3.5, total), total / 25.0);
+  float norm = max(0.001, weight);
+  vec2 v = sumV / norm, d = sumP / norm;
+  float variance = radius2 - dot(sumP, d);
+  float rotation = (spin - dot(vec2(-d.y, d.x), sumV)) / max(0.001, variance + 240.0 * weight);
+  float spread = max(0.0, (square - rotation * rotation * variance) / norm - dot(v, v));
+  float confidence = smoothstep(0.55, 3.0, weight) * (1.0 - smoothstep(65.0, 430.0, spread));
+  vec2 fit = v - clamp(rotation, -0.66, 0.66) * vec2(-d.y, d.x);
+  color = vec4(packV(fit), confidence, smoothstep(0.25, 2.0, moving));
 }`
 
-// 合成时优先验证全局或区域候选。候选无法解释两个端点时再使用投影和邻近原图。
-export const compose = fragment + `
-uniform sampler2D vectors, forwardField, camera, region;
+// 同一张连续位移图同时向两端取样。粗层跟踪轮廓，中层在相邻轨迹中择优，细层只做亚像素校正。
+export const estimate = motion + `
+uniform sampler2D parent, reverseField;
+uniform float stride, lod;
+uniform bool coarse;
+vec2 prior(vec2 p) { return decode(textureLod(parent, p, 0.0)); }
+float matchCost(vec2 v) {
+  vec2 halfV = 0.5 * v * unit;
+  float cost = 0.0;
+  for (int j = 0; j < 9; j++) {
+    vec2 p = uv + vec2(j % 3 - 1, j / 3 - 1) * unit * stride * 1.3;
+    vec3 diff = textureLod(earlier, p - halfV, lod).rgb - textureLod(later, p + halfV, lod).rgb;
+    cost += min(distanceRGB(diff), 0.18);
+  }
+  return cost;
+}
+void main() {
+  if (simplePair()) { color = encode(vec2(0)); return; }
+  vec2 v = decode(texelFetch(camera, ivec2(0), 0));
+  mat2 warp = mat2(0);
+  if (!coarse) {
+    vec2 d = 0.63 / vec2(textureSize(parent, 0));
+    vec2 b = vec2(d.x, -d.y);
+    vec2 tl = prior(uv - d), br = prior(uv + d), tr = prior(uv + b), bl = prior(uv - b);
+    v = (tl + br + tr + bl) * 0.25;
+    // 局部雅可比只保留旋转和均匀缩放，避免把邻接的不同运动解释成剪切。
+    vec2 vx = (tr + br - tl - bl) * 0.25 * unit.x / d.x;
+    vec2 vy = (bl + br - tr - tl) * 0.25 * unit.y / d.y;
+    float angle = clamp((vx.y - vy.x) * 0.5, -0.74, 0.74);
+    float scale = clamp((vx.x + vy.y) * 0.5, -0.12, 0.12);
+    warp = mat2(scale, angle, -angle, scale);
+    if (stride >= 2.0 && stride <= 8.0) {
+      vec4 fit = textureLod(reverseField, uv, 0.0);
+      vec2 guide = unpackV(fit);
+      if (stride == 8.0) v = mix(v, guide, 0.55 * fit.z * fit.w);
+      if (length(vx) + length(vy) > 0.13 || length(v) > 0.3) {
+        vec2 choices[7] = vec2[](vec2(0), prior(uv), tl, tr, br, bl, guide);
+        vec2 winner = v;
+        float low = matchCost(v);
+        for (int i = 0; i < 7; i++) {
+          vec2 z = choices[i];
+          float cost = matchCost(z) + 0.014 * min(2.5, length(v - z) / stride);
+          if (i == 0) cost -= 0.009;
+          if (cost < low) { low = cost; winner = z; }
+        }
+        v = mix(v, winner, 0.9);
+        warp *= 0.1;
+      }
+    }
+  }
+
+  vec2 a = uv - 0.5 * v * unit, b = uv + 0.5 * v * unit;
+  vec2 samples[9];
+  float error = 0.0;
+  for (int i = 0; i < 9; i++) {
+    vec2 d = vec2(i % 3 - 1, i / 3 - 1) * stride;
+    vec2 j = warp * d * 0.5;
+    vec3 luma = vec3(0.28, 0.55, 0.17);
+    float x = dot(textureLod(earlier, a + (d - j) * unit, lod).rgb, luma);
+    float y = dot(textureLod(later, b + (d + j) * unit, lod).rgb, luma);
+    error += abs(x - y);
+    samples[i] = vec2((x + y) * 0.5, x - y);
+  }
+
+  // 四个相邻小格构造 Lucas-Kanade 的 2×2 正规方程。低纹理和高残差处减小校正量。
+  vec3 m = vec3(0);
+  vec2 rhs = vec2(0);
+  for (int i = 0; i < 4; i++) {
+    int j = i + i / 2;
+    vec2 q = samples[j], u = samples[j + 1], r = samples[j + 3], z = samples[j + 4];
+    vec2 g = 0.5 * vec2(u.x + z.x - q.x - r.x, r.x + z.x - q.x - u.x);
+    m += vec3(g.x * g.x, g.y * g.y, g.x * g.y);
+    rhs += g * (0.25 * (u.y + z.y + q.y + r.y));
+  }
+  float damping = mix(0.0016, 0.009, smoothstep(2.0, 16.0, stride));
+  m.xy += damping + min(0.45, error * error * 0.006) * (1.0 - smoothstep(2.0, 9.0, stride));
+  vec2 dv = vec2(m.y * rhs.x - m.z * rhs.y, m.x * rhs.y - m.z * rhs.x) / (m.x * m.y - m.z * m.z);
+  color = encode(v + stride * dv / max(1.0, length(dv) * 1.45));
+}`
+
+// 比较按同一位移和按相邻位移取色时的边缘强度。只有后者才出现的突变是撕裂的迹象。
+export const guard = motion + `
+uniform sampler2D parent, forwardField, reverseField;
+uniform float lod;
+float seam(vec2 offset, vec2 v, vec3 x, vec3 y) {
+  vec2 q = uv + offset;
+  vec2 w = decode(textureLod(parent, q, 0.0));
+  vec3 xa = textureLod(earlier, q - 0.5 * unit * v, lod + 1.0).rgb;
+  vec3 ya = textureLod(later, q + 0.5 * unit * v, lod + 1.0).rgb;
+  vec3 xb = textureLod(earlier, q - 0.5 * unit * w, lod + 1.0).rgb;
+  vec3 yb = textureLod(later, q + 0.5 * unit * w, lod + 1.0).rgb;
+  float extra = max(distanceRGB(x - xb) - distanceRGB(x - xa), distanceRGB(y - yb) - distanceRGB(y - ya));
+  return smoothstep(0.08, 0.32, extra);
+}
+void main() {
+  if (simplePair()) { color = vec4(0); return; }
+  vec2 v = decode(textureLod(parent, uv, 0.0));
+  vec3 a = textureLod(earlier, uv - 0.5 * v * unit, lod + 1.0).rgb;
+  vec3 b = textureLod(later, uv + 0.5 * v * unit, lod + 1.0).rgb;
+  float gap = distanceRGB(a - b);
+  float edges = max(seam(unit * vec2(3, 0), v, a, b), seam(unit * vec2(0, 3), v, a, b));
+  float raw = distanceRGB(textureLod(earlier, uv, lod + 1.0).rgb - textureLod(later, uv, lod + 1.0).rgb);
+  float risk = edges + 0.15 * smoothstep(0.14, 0.43, gap) + 0.11 * smoothstep(0.23, 0.58, raw);
+  vec2 broad = decode(textureLod(forwardField, uv, 0.0));
+  vec4 fit = textureLod(reverseField, uv, 0.0);
+  broad = mix(broad, unpackV(fit), fit.z * fit.w * 0.75);
+  color = vec4(packV(mix(broad, v, 0.26)), risk, min(1.0, gap * 3.0));
+}`
+
+// 对运动图做可分离的高斯平滑。原画不做模糊。放大稀少的异常边缘，降低 RGBA8 逐级取平均的量化误差。
+export const blur = fragment + `
+uniform sampler2D parent;
+uniform float stride;
+void main() {
+  vec2 d = (stride > 0.0 ? vec2(1, 0) : vec2(0, 1)) * unit * abs(stride);
+  vec4 sum = vec4(0);
+  for (int i = -5; i <= 5; i++) {
+    float x = float(i);
+    sum += textureLod(parent, uv + x * d, stride > 0.0 ? 2.0 : 0.0) * exp(-0.11 * x * x);
+  }
+  color = sum / 5.29484;
+  color.z *= 1.75;
+}`
+
+// 先在中间时刻的运动图上反查轨迹，再从两张全分辨率原画取色。所有插值时刻共享同一个保护强度。
+export const compose = motion + `
+uniform sampler2D vectors, region;
 uniform float phase;
+vec2 velocity(vec2 p, float risk) {
+  vec2 v = decode(textureLod(vectors, p, 0.0));
+  vec2 broad = unpackV(textureLod(region, p, 0.0));
+  return mix(v, broad, risk) * unit;
+}
+bool outside(vec2 p) { return any(lessThan(min(p, 1.0 - p), vec2(0))); }
+vec3 interpolate(vec2 p, vec2 v, float bias, out float gap) {
+  vec2 pa = p - phase * v, pb = p + (1.0 - phase) * v;
+  vec3 a = textureLod(earlier, pa, 0.0).rgb;
+  vec3 b = textureLod(later, pb, 0.0).rgb;
+  gap = distanceRGB(a - b);
+  if (outside(pa)) bias = 1.0;
+  if (outside(pb)) bias = 0.0;
+  return mix(a, b, bias);
+}
 void main() {
   vec2 p = vec2(uv.x, 1.0 - uv.y);
   if (phase <= 0.0) { color = textureLod(earlier, p, 0.0); return; }
   if (phase >= 1.0) { color = textureLod(later, p, 0.0); return; }
-  vec3 a0 = textureLod(earlier, p, 0.0).rgb;
-  vec3 b0 = textureLod(later, p, 0.0).rgb;
-  vec2 scene = textureLod(forwardField, vec2(0.5), 16.0).ba;
-  vec4 stats = texelFetch(camera, ivec2(1, 0), 0);
-  if (stats.r > 0.98 && stats.g > 0.015 && stats.b > 0.36 && stats.a > 0.02) {
-    color = vec4(mix(a0, b0, phase), 1.0);
+  vec4 scene = texelFetch(camera, ivec2(1, 0), 0);
+  vec4 total = textureLod(region, vec2(0.5), 15.0);
+  if (scene.a > 0.95) {
+    color = mix(textureLod(earlier, p, 0.0), textureLod(later, p, 0.0), phase);
     return;
   }
-  if ((stats.r < 0.58 && stats.b > 0.69 && scene.x > 0.04 && scene.x > scene.y * 0.16) ||
-      scene.x > 0.22 || (scene.y > 0.29 && scene.x > scene.y * 0.61)) {
-    color = vec4(phase < 0.5 ? a0 : b0, 1.0);
+  if (scene.b < 0.5 && ((scene.r < 0.38 && total.a > 0.14 && scene.g > 0.15) || total.a > 0.42)) {
+    color = phase < 0.5 ? textureLod(earlier, p, 0.0) : textureLod(later, p, 0.0);
     return;
   }
-  vec4 field = textureLod(vectors, p, 0.0);
-  vec2 v = unpackV(field);
-  vec4 pan = texelFetch(camera, ivec2(0), 0);
-  vec2 panV = unpackV(pan);
-  ivec2 cell = ivec2(p * vec2(textureSize(region, 0)));
-  vec4 tile = texelFetch(region, cell, 0);
-  vec2 tileV = unpackV(tile);
-  // 区分整体平移和静止背景上的局部运动，避免把字幕或重复纹理随前景一起拖走。
-  bool broad = pan.b > 0.52 && pan.a > 0.12 && (tile.b < 0.52 || length(tileV - panV) <= 2.0 || pan.b > 0.75);
-  bool sparse = scene.y < 0.09 && pan.a < 0.13 && pan.b > 0.23;
-  if (sparse && (tile.b < 0.5 || length(tileV - panV) < 2.5)) broad = true;
-  vec2 proposal = broad ? panV : tileV;
-  float support = broad ? pan.b : tile.b;
-  if (sparse && broad) support = max(support, 0.54);
-  float raw = distanceRGB(a0 - b0);
-  if (scene.y < 0.09 && raw < 0.003 && tile.a < 0.002 && length(v) < 0.25) {
-    color = vec4(a0, 1.0);
-    return;
+  vec2 pan = decode(texelFetch(camera, ivec2(0), 0)) * unit;
+  float gap;
+  if (scene.b > 0.9) { color = vec4(interpolate(p, pan, phase, gap), 1); return; }
+
+  // 大面积色块换形时，保留较近原画的线条和五官，同时继续沿平滑轨迹移动。
+  float risk = smoothstep(0.036, 0.060, total.z) * smoothstep(0.10, 0.17, scene.g)
+    * smoothstep(0.42, 0.50, scene.a) * smoothstep(0.001, 0.011, total.a);
+  if (scene.b > 0.5) risk = 0.0;
+  vec2 v = velocity(p, risk);
+  v = velocity(p + (0.5 - phase) * v, risk);
+  float bias = mix(phase, phase < 0.5 ? 0.0 : 1.0, smoothstep(0.30, 0.83, risk));
+  vec3 result = interpolate(p, v, bias, gap);
+  if (scene.b > 0.5) {
+    // 横移镜头同时存在静止图层。只有邻域也不动时才固定内嵌字幕等细节。
+    vec3 a = textureLod(earlier, p, 0.0).rgb;
+    vec3 b = textureLod(later, p, 0.0).rgb;
+    vec2 k = unit * 2.5;
+    float here = distanceRGB(textureLod(earlier, p + k, 0.0).rgb - textureLod(later, p + k, 0.0).rgb)
+      + distanceRGB(textureLod(earlier, p - k, 0.0).rgb - textureLod(later, p - k, 0.0).rgb);
+    vec3 moved = interpolate(p, pan, phase, gap);
+    result = mix(result, moved, 1.0 - smoothstep(0.004, 0.03, gap));
+    float stationary = (1.0 - smoothstep(0.003, 0.016, distanceRGB(a - b))) * (1.0 - smoothstep(0.01, 0.08, here));
+    result = mix(result, a, stationary);
   }
-  if (support > 0.4) {
-    vec2 delta = proposal * unit;
-    vec3 x = textureLod(earlier, p - phase * delta, 0.0).rgb;
-    vec3 y = textureLod(later, p + (1.0 - phase) * delta, 0.0).rgb;
-    float gap = distanceRGB(x - y);
-    if (scene.y < 0.09 && raw < 0.005 && distanceRGB(x - a0) > 0.018) {
-      float leave = distanceRGB(x - textureLod(later, p - phase * delta, 0.0).rgb);
-      float enter = distanceRGB(y - textureLod(earlier, p + (1.0 - phase) * delta, 0.0).rgb);
-      if (min(leave, enter) < 0.008) { color = vec4(a0, 1.0); return; }
-    }
-    if (gap < 0.008 && (support > 0.62 || raw > 0.015 || field.b > 0.28 || (sparse && field.a > 0.2))) {
-      if (!sparse && broad && raw < 0.004 && distanceRGB(x - a0) > 0.04 && length(v) < 0.1) {
-        color = vec4(a0, 1.0);
-      } else {
-        color = vec4(mix(x, y, phase), 1.0);
-      }
-      return;
-    }
-    // 如果只有一侧随物体移走，用另一侧刚露出的背景填补空洞。
-    if (sparse && broad && raw > 0.04 && gap > 0.035) {
-      float ma = distanceRGB(a0 - textureLod(later, p + delta, 0.0).rgb);
-      float mb = distanceRGB(b0 - textureLod(earlier, p - delta, 0.0).rgb);
-      if (min(ma, mb) < 0.012 && abs(ma - mb) > 0.04) {
-        color = vec4(ma < mb ? b0 : a0, 1.0);
-        return;
-      }
-    }
-    if (length(v - proposal) < 1.6 || (gap < 0.05 && (support > 0.72 || field.b > 0.35))) {
-      v = proposal;
-      field.ba = vec2(0, 1);
-    }
-  }
-  vec2 d = v * unit;
-  vec3 a = textureLod(earlier, p - phase * d, 0.0).rgb;
-  vec3 b = textureLod(later, p + (1.0 - phase) * d, 0.0).rgb;
-  float diff = distanceRGB(a - b);
-  float bias = mix(phase, smoothstep(0.42, 0.58, phase), smoothstep(0.055, 0.23, diff));
-  vec3 warped = mix(a, b, bias);
-  float reject = smoothstep(0.012, 0.08, diff - raw) + smoothstep(0.45, 0.94, field.b) * smoothstep(0.045, 0.29, diff);
-  float weight = smoothstep(0.3, 0.9, field.a) * (1.0 - clamp(reject, 0.0, 1.0));
-  vec3 local = mix(a0, b0, smoothstep(0.4, 0.6, phase));
-  color = vec4(mix(local, warped, weight), 1.0);
+  color = vec4(result, 1);
 }`

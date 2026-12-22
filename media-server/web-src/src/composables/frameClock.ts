@@ -4,6 +4,7 @@ interface Anchor {
   slot: number
   pts: number
   serial: number
+  index: number
 }
 
 export interface Sample {
@@ -24,6 +25,8 @@ export class FrameClock {
   private lastTick = 0
   private displayPeriod = 0
   private playhead = 0
+  private delay = 0
+  private sparse = false
 
   get sourceRate() {
     return this.period ? 1 / this.period : 0
@@ -36,24 +39,37 @@ export class FrameClock {
     this.lastTime = -Infinity
     this.lastTick = 0
     this.displayPeriod = 0
+    this.delay = 0
+    this.sparse = false
   }
 
-  push(pts: number, serial: number) {
+  push(pts: number, serial: number, speed = 1) {
+    let span = 1
     const prev = this.frames[this.frames.length - 1]
     if (prev) {
       const delta = pts - prev.pts
+      // 部分浏览器在加速播放时仍按片源帧率回调，连续回调间可能跨过两格原画。
+      // 只在序号连续、时间差能对上整倍周期时识别这种节奏。真正断序仍然重置。
+      if (speed > 1 && this.period && serial === prev.serial + 1) {
+        const ratio = delta / this.period
+        if (Math.abs(ratio - 2) < 0.02) span = 2
+        else if (Math.abs(ratio - 0.5) < 0.005) this.period = delta
+      }
+      const step = delta / span
       // seek、循环、掉帧或变帧率突变时不跨越断点合成。
       if (serial !== prev.serial + 1 || delta <= 0 || delta > 0.25 ||
-        (this.period && Math.abs(delta - this.period) > this.period * 0.45)) {
+        (this.period && Math.abs(step - this.period) > this.period * 0.45)) {
         this.reset()
       } else {
-        this.period = this.period ? this.period + (delta - this.period) * 0.12 : delta
+        if (span > 1) this.sparse = true
+        this.period = this.period ? this.period + (step - this.period) * 0.12 : step
       }
     }
     if (!this.frames.length) this.origin = pts
     const slot = this.ordinal++ % FRAME_SLOTS
     if (this.frames.length === FRAME_SLOTS) this.frames.shift()
-    this.frames.push({ slot, pts, serial })
+    const index = prev && this.frames.length ? prev.index + span : 0
+    this.frames.push({ slot, pts, serial, index })
     return slot
   }
 
@@ -68,9 +84,8 @@ export class FrameClock {
     if (!newest) return
     const original = (a: Anchor) => this.emit(a.pts, a.slot, a.slot, 0)
     // 选到低于当前播放帧率的目标时保持原帧，不丢帧去凑目标。
-    if (frames.length < 2 || (settings.mode === 'fps' && settings.fps <= this.sourceRate * speed * 1.01)) {
-      return original(newest)
-    }
+    const native = settings.mode === 'fps' && settings.fps <= this.sourceRate * speed * 1.01
+    if (frames.length < 2 || (native && !this.sparse)) return original(newest)
 
     // 用刷新时间推进画面，逐步校准回媒体时钟，避免 currentTime 在量化边界抖动。
     // 卡顿或跳转直接重新对齐，不在主线程补跑错过的帧。
@@ -84,24 +99,41 @@ export class FrameClock {
       if (!this.displayPeriod) this.displayPeriod = elapsed
       else this.displayPeriod += (Math.min(elapsed, this.displayPeriod * 1.25) - this.displayPeriod) * 0.1
     }
-    // 保留一帧和少量调度余量，最多等 80 ms。三个槽位即可覆盖当前和上一对原帧。
-    const time = Math.min(newest.pts, this.playhead - Math.min(this.period * 1.2, 0.08 * speed))
+    // 正常等一帧再留两成余量。半速 24 帧的两帧间隔约 83 ms，慢放按媒体时间限延迟。
+    // 视频回调可能持续早到或晚到。采样碰到缓冲区边界时挪动时钟，避免每对都漏掉
+    // 同一张补帧。回调恢复后每秒向正常延迟靠近 3 ms，避免一次性跳动。
+    const target = this.target(settings, speed)
+    const limit = 0.08 * Math.max(1, speed)
+    const normal = Math.min(this.period * 1.2, limit)
+    if (frames.length < FRAME_SLOTS || !elapsed) {
+      this.delay = normal
+    } else {
+      const step = elapsed * speed * 0.003
+      const next = Math.min(this.delay + step, Math.max(this.delay - step, normal))
+      // 向下取整时还可能用到前一个采样点，给最早的原画留出余量。
+      const margin = Math.min(this.period * 0.5, speed / target)
+      const minDelay = this.playhead - newest.pts
+      const maxDelay = this.playhead - frames[0].pts - margin
+      this.delay = Math.max(0, Math.min(limit, maxDelay, Math.max(minDelay, next)))
+    }
+    const time = Math.min(newest.pts, this.playhead - this.delay)
     if (time <= this.lastTime || time < frames[0].pts) return
     let i = 0
     while (i + 1 < frames.length - 1 && time >= frames[i + 1].pts) i++
     let a = frames[i], b = frames[i + 1]
     let phase: number
-    if (this.displayPeriod * this.target(settings, speed) >= 0.995) {
+    if (this.displayPeriod * target >= 0.995) {
       // 例如在 60 Hz 屏幕上选 72 帧，按屏幕时刻合成，避免每五次刷新跳过一个采样点。
       phase = (time - a.pts) / (b.pts - a.pts)
-    } else if (settings.mode === 'factor') {
+    } else if (settings.mode === 'factor' || native) {
       // 用原帧序号做倍数的时基，23.976 等非整数片源也能保留每张原帧。
-      const index = this.ordinal - frames.length + i
-      const position = index + (time - a.pts) / (b.pts - a.pts)
-      const at = Math.floor(position * settings.factor + 1e-7) / settings.factor
-      if (at < index && i === 0) return
-      if (at < index) { b = a; a = frames[i - 1] }
-      phase = at < index ? at - index + 1 : at - index
+      // 加速时按片源格数计步。目标接近原速时只补浏览器没有交付的格子。
+      const factor = native ? 1 : settings.factor
+      const position = a.index + (b.index - a.index) * (time - a.pts) / (b.pts - a.pts)
+      const at = Math.floor(position * factor + 1e-7) / factor
+      if (at < a.index && i === 0) return
+      if (at < a.index) { b = a; a = frames[i - 1] }
+      phase = (at - a.index) / (b.index - a.index)
     } else {
       // 24 → 60 等非整数倍关系用等间隔时间点，不交替播放整段 2× / 3×。
       const step = speed / settings.fps
