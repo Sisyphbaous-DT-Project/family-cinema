@@ -43,22 +43,32 @@
 
 ### 实时插帧公式
 
-假设一条轮廓从前一帧 $I_0$ 到后一帧 $I_1$ 匀速向右移动了 12 个像素。开启 3 倍插帧时，两张补帧对应 $t=1/3$ 和 $t=2/3$，轮廓应分别向右移动 4 和 8 个像素。
+假设一条轮廓从前一帧 I<sub>0</sub> 到后一帧 I<sub>1</sub> 匀速向右移动了 12 个像素。开启 3 倍插帧后，播放器在这段时间的 1/3 和 2/3 处各补一帧。相对于前一帧，轮廓分别向右移动 4 和 8 个像素。
 
-在常规运动场景中，[插帧着色器](media-server/web-src/src/composables/frameShaders.ts#L355-L411) 先沿运动轨迹找到像素 $p$ 在两张原帧中的对应位置，再混合两处的颜色。其中 $w_t$ 是后一帧的颜色权重。
+在常规运动场景中，[插帧着色器](media-server/web-src/src/composables/frameShaders.ts#L355-L411) 先沿运动轨迹找到像素 <i>p</i> 在两张原帧中的对应位置，再混合两处的颜色。图中的 <i>t</i> 表示补帧时刻，<i>w</i><sub>t</sub> 表示后一帧的颜色权重。
 
-```math
+<p align="center">
+  <img src="docs/frame-interpolation.svg" width="533" alt="实时插帧公式。按撕裂风险融合精细和平滑运动场，估计像素位移，计算两帧的取色权重，最后合成中间帧。">
+</p>
+
+播放器根据撕裂风险 <i>r</i> 调整精细运动场和平滑运动场各自的权重。风险越高，运动轨迹越平滑，取色也越偏向时间上较近的原帧。上例中，当 <i>r</i> ≥ 0.83 时，第一张补帧只从前一帧取色，第二张只从后一帧取色。轮廓仍沿轨迹移动，快速转头时五官更不容易出现重影或碎裂。
+
+<details>
+<summary>查看和复制 LaTeX 公式</summary>
+
+```tex
 \begin{aligned}
 U &= (1-r)V + r\widetilde V \\[2pt]
 v_t &= U\!\left(p+(\tfrac{1}{2}-t)U(p)\right) \\[2pt]
-a &= \operatorname{smoothstep}(0.30,0.83,r) \\[2pt]
+z &= \min\left(1,\max\left(0,\frac{r-0.30}{0.53}\right)\right) \\[2pt]
+a &= z^2(3-2z) \\[2pt]
 w_t &= (1-a)t + a\,\mathbf{1}_{t\ge 1/2} \\[2pt]
 \widehat I_t(p) &= (1-w_t)I_0(p-tv_t) \\[2pt]
 &\quad + w_t I_1\!\left(p+(1-t)v_t\right)
 \end{aligned}
 ```
 
-播放器将精细运动场 $V$ 与平滑运动场 $\widetilde V$ 合成运动场 $U$，再计算时刻 $t$ 的位移 $v_t$。撕裂风险 $r$ 越高，运动轨迹越平滑，取色也越偏向较近的原帧。上例中，当 $r\ge 0.83$ 时，第一张补帧只从前一帧取色，第二张只从后一帧取色。轮廓仍沿轨迹移动，快速转头时五官更不容易出现重影或碎裂。
+</details>
 
 ## 选源与手机验证
 
