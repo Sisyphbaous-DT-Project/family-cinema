@@ -211,6 +211,18 @@ func (r *Resolver) static(ctx context.Context, rule *rules.Rule, epURL, referer 
 		if f := r.probe(ctx, rule, epURL, referer); f != nil {
 			return f
 		}
+	} else if wrapped := wrappedMediaURL(epURL); wrapped != "" {
+		// atom.php 一类播放页把真实 m3u8 放在 url 参数里，直接探测省去手机 WebView 嗅探
+		if f := r.probe(ctx, rule, wrapped, referer); f != nil {
+			return f
+		}
+		if referer == "" {
+			if u, err := url.Parse(epURL); err == nil && u.Host != "" {
+				if f := r.probe(ctx, rule, wrapped, u.Scheme+"://"+u.Host+"/"); f != nil {
+					return f
+				}
+			}
+		}
 	}
 	type page struct {
 		url, ref string
@@ -261,6 +273,7 @@ func headerRetryStatus(code int) bool {
 }
 
 // probeTarget 按目标自带的头请求前 1KB；isHLS 时要求内容是 m3u8，否则要求像 mp4/flv 视频流。
+// 4xx 拒绝走补 Referer/Origin 回退不重试；网络错误或 200 空响应（CDN 偶发限流）在 8 秒预算内最多再试两次。
 // 失败时返回一句能直接给用户看的原因（只含主机名，不含地址里的签名参数）。
 func (r *Resolver) probeTarget(ctx context.Context, t hls.Target, isHLS bool) (int64, error) {
 	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -280,73 +293,91 @@ func (r *Resolver) probeTarget(ctx context.Context, t hls.Target, isHLS bool) (i
 	if !isHLS {
 		rng = "bytes=0-1023"
 	}
-	resp, err := r.Proxy.Open(pctx, http.MethodGet, t, rng)
-	if err == nil && !isHLS && resp.StatusCode == http.StatusNotFound {
-		// 有的站拒绝 Range 探测；完整 GET 仍然只读前 1KB，不会把整集拉下来
-		resp.Body.Close()
-		resp, err = r.Proxy.Open(pctx, http.MethodGet, t, "")
-	}
-	if err == nil && headerRetryStatus(resp.StatusCode) && t.Referer == "" && t.FallbackReferer != "" {
-		// 先尊重原请求的"无 Referer"；确实被拒后，才退回播放页地址
-		resp.Body.Close()
-		t.Referer = t.FallbackReferer
-		log.Printf("%s 视频探测补 Referer: %s", channel, t.Referer)
-		resp, err = r.Proxy.Open(pctx, http.MethodGet, t, "")
-	}
-	if err == nil && headerRetryStatus(resp.StatusCode) {
-		if _, hasOrigin := sniffHeader(t.Headers, "Origin"); !hasOrigin {
-			if u, parseErr := url.Parse(t.Referer); parseErr == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
-				// WebView 有时不暴露 Origin；只在 404 时按播放页来源补一次，不改变正常请求
-				headers := map[string]string{}
-				for k, v := range t.Headers {
-					headers[k] = v
+	once := func() (int64, bool, error) {
+		resp, err := r.Proxy.Open(pctx, http.MethodGet, t, rng)
+		if err == nil && !isHLS && resp.StatusCode == http.StatusNotFound {
+			// 有的站拒绝 Range 探测；完整 GET 仍然只读前 1KB，不会把整集拉下来
+			resp.Body.Close()
+			resp, err = r.Proxy.Open(pctx, http.MethodGet, t, "")
+		}
+		if err == nil && headerRetryStatus(resp.StatusCode) && t.Referer == "" && t.FallbackReferer != "" {
+			// 先尊重原请求的"无 Referer"；确实被拒后，才退回播放页地址
+			resp.Body.Close()
+			t.Referer = t.FallbackReferer
+			log.Printf("%s 视频探测补 Referer: %s", channel, t.Referer)
+			resp, err = r.Proxy.Open(pctx, http.MethodGet, t, "")
+		}
+		if err == nil && headerRetryStatus(resp.StatusCode) {
+			if _, hasOrigin := sniffHeader(t.Headers, "Origin"); !hasOrigin {
+				if u, parseErr := url.Parse(t.Referer); parseErr == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+					// WebView 有时不暴露 Origin；只在 404 时按播放页来源补一次，不改变正常请求
+					headers := map[string]string{}
+					for k, v := range t.Headers {
+						headers[k] = v
+					}
+					origin := u.Scheme + "://" + u.Host
+					headers["Origin"] = origin
+					t.Headers = headers
+					resp.Body.Close()
+					log.Printf("%s 视频探测补 Origin: %s", channel, origin)
+					resp, err = r.Proxy.Open(pctx, http.MethodGet, t, "")
 				}
-				origin := u.Scheme + "://" + u.Host
-				headers["Origin"] = origin
-				t.Headers = headers
-				resp.Body.Close()
-				log.Printf("%s 视频探测补 Origin: %s", channel, origin)
-				resp, err = r.Proxy.Open(pctx, http.MethodGet, t, "")
 			}
+		}
+		if err != nil {
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				err = ue.Err // 去掉错误里带的完整地址
+			}
+			log.Printf("%s 视频探测请求失败 %s: %v", channel, host, err)
+			return 0, true, fmt.Errorf("盒子连不上 %s，可能被网络屏蔽", host)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			return 0, resp.StatusCode >= 500, fmt.Errorf("%s 拒绝了盒子的请求（HTTP %d），可能绑定了手机的网络", host, resp.StatusCode)
+		}
+		head, readErr := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		ok := false
+		if isHLS {
+			ok = hls.IsM3U8(head)
+		} else {
+			ok = strings.Contains(ct, "video") || strings.Contains(ct, "octet-stream") ||
+				(len(head) >= 8 && string(head[4:8]) == "ftyp")
+		}
+		if !ok || readErr != nil {
+			return 0, true, fmt.Errorf("%s 返回的不是视频", host)
+		}
+		// 复用本次探测，不为显示码率再请求一次视频。206 的 Content-Length 只是本次返回的片段长度。
+		if isHLS {
+			return 0, false, nil
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			_, total, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
+			n, err := strconv.ParseInt(total, 10, 64)
+			if err == nil && n > 0 {
+				return n, false, nil
+			}
+			return 0, false, nil
+		}
+		return max(resp.ContentLength, 0), false, nil
+	}
+	var size int64
+	var retryable bool
+	var err error
+	for i := 0; i < 3; i++ {
+		size, retryable, err = once()
+		if err == nil || !retryable || pctx.Err() != nil {
+			break
+		}
+		log.Printf("%s 视频探测将重试 %s: %v", channel, host, err)
+		select {
+		case <-pctx.Done():
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err // 去掉错误里带的完整地址
-		}
 		log.Printf("%s 视频探测失败 %s: %v", channel, host, err)
-		return 0, fmt.Errorf("盒子连不上 %s，可能被网络屏蔽", host)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		log.Printf("%s 视频探测失败 %s: HTTP %d", channel, host, resp.StatusCode)
-		return 0, fmt.Errorf("%s 拒绝了盒子的请求（HTTP %d），可能绑定了手机的网络", host, resp.StatusCode)
-	}
-	head, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	ok := false
-	if isHLS {
-		ok = hls.IsM3U8(head)
-	} else {
-		ok = strings.Contains(ct, "video") || strings.Contains(ct, "octet-stream") ||
-			(len(head) >= 8 && string(head[4:8]) == "ftyp")
-	}
-	if !ok {
-		log.Printf("%s 视频探测失败 %s: 内容不是视频 (类型 %q, 前 16 字节 %q)", channel, host, ct, head[:min(len(head), 16)])
-		return 0, fmt.Errorf("%s 返回的不是视频", host)
-	}
-	// 复用本次探测，不为显示码率再请求一次视频。206 的 Content-Length 只是本次返回的片段长度。
-	if isHLS {
-		return 0, nil
-	}
-	if resp.StatusCode == http.StatusPartialContent {
-		_, total, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
-		n, err := strconv.ParseInt(total, 10, 64)
-		if err == nil && n > 0 {
-			return n, nil
-		}
-		return 0, nil
-	}
-	return max(resp.ContentLength, 0), nil
+	return size, err
 }

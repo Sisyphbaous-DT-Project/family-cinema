@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -41,7 +42,7 @@ type Options struct {
 	AdBlock    bool   // 规则开了去广告：过滤 m3u8 里的广告段
 	WorkDir    string // 这一集的临时目录（分段存这里，重下时已下好的分段不再下）
 	Out        string // 下好的 mp4 写到这里
-	Parallel   int    // 同时下几段，默认 3（和 Kazumi 一样）
+	Parallel   int    // 未开加速时同时下几段，默认 6
 	OnProgress func(Progress)
 	Accel      *Acceleration // 可空：普通下载；不空时 MP4 可分块，HLS 可动态增加通道
 	// MergeSlot 拼接要排队时传一个容量为 1 的通道（几集同时下载、共用一个）：
@@ -70,8 +71,11 @@ func (opt Options) mergeTurn(ctx context.Context, p Progress) (func(), error) {
 
 const (
 	maxPlaylistBytes = 2 << 20
-	segTimeout       = 90 * time.Second
+	segTotalTimeout  = 10 * time.Minute // 单段兜底总上限，防极端情况下一直挂住
 )
+
+// segIdleTimeout 分段看门狗：这么久没有新字节才判卡死，慢的大分段允许下完（var 便于测试缩短）
+var segIdleTimeout = 25 * time.Second
 
 // retryDelays 每段最多试 3 次，失败后分别等 1、3 秒再试（和 Kazumi 的 1/3/9 秒同思路，最后一次失败就放弃）
 var retryDelays = []time.Duration{time.Second, 3 * time.Second}
@@ -89,7 +93,7 @@ func Episode(ctx context.Context, opt Options) error {
 // 多集同时下载时，调用方可以把拼接交给另一个队列，下载工位就能直接领下一集。
 func Download(ctx context.Context, opt Options) (func() error, error) {
 	if opt.Parallel <= 0 {
-		opt.Parallel = 3
+		opt.Parallel = 6
 	}
 	if opt.OnProgress == nil {
 		opt.OnProgress = func(Progress) {}
@@ -196,8 +200,9 @@ func hlsDownload(ctx context.Context, opt Options, body string) (func() error, e
 		accel = &Acceleration{NormalParallel: opt.Parallel}
 	} else {
 		accel.NormalParallel = opt.Parallel
-		accel.BoxParallel = 6
+		accel.BoxParallel = 16
 		accel.PhoneParallel = 2
+		accel.MaxParallel = 24
 		accel.support(true)
 	}
 	err = runDynamic(ctx, accel, todo, opt.Fetch, func(cctx context.Context, i int, fetch Fetcher) error {
@@ -322,67 +327,218 @@ func fetchSegment(ctx context.Context, fetch Fetcher, s Segment, keys map[string
 
 const maxSegBytes = 64 << 20
 
-// streamSegment 不加密的分段边收边写进临时文件，写完再改名。不在内存里攒整段：
-// 有的片源一段就二十多 MB，两集同时下、每集同时拉几段，全读进内存会把盒子（剩余内存一百多 MB）吃光
-func streamSegment(ctx context.Context, fetch Fetcher, u, dst string, ts bool) (int64, error) {
-	cctx, cancel := context.WithTimeout(ctx, segTimeout)
-	defer cancel()
-	resp, err := fetch(cctx, u, "")
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	body := io.LimitReader(resp.Body, maxSegBytes+1)
-	tmp := dst + ".tmp"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return 0, err
-	}
-	var n int64
-	if ts {
-		// 伪装成图片的分段前面有一小段假文件头：先读开头一小块，从 TS 同步字节那里开始写
-		head := make([]byte, 64<<10)
-		hn, err := io.ReadFull(body, head)
-		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-			f.Close()
-			os.Remove(tmp)
-			return 0, err
-		}
-		h := stripToTS(head[:hn])
-		w, err := f.Write(h)
-		n += int64(w)
-		if err != nil {
-			f.Close()
-			os.Remove(tmp)
-			return 0, err
-		}
-	}
-	m, err := io.Copy(f, body)
-	n += m
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	switch {
-	case err != nil:
-	case n > maxSegBytes:
-		err = errors.New("内容大得不正常")
-	case n == 0:
-		err = errors.New("内容是空的")
-	}
-	if err != nil {
-		os.Remove(tmp)
-		return 0, err
-	}
-	return n, os.Rename(tmp, dst)
+// idleReader 每次从底层读到新字节就重置看门狗；连接活着但长时间不出数据时由看门狗取消请求
+type idleReader struct {
+	r    io.Reader
+	idle *time.Timer
+	d    time.Duration
 }
 
-// fetchAll 取整个内容（单次请求限时 segTimeout，最多 limit 字节）
-func fetchAll(ctx context.Context, fetch Fetcher, u string, limit int64) ([]byte, error) {
-	cctx, cancel := context.WithTimeout(ctx, segTimeout)
+func (r *idleReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.idle.Reset(r.d)
+	}
+	return n, err
+}
+
+// contentRangeStart 从 "bytes 123-456/789" 取起始偏移，解析不出返回 -1
+func contentRangeStart(cr string) int64 {
+	s := strings.TrimSpace(cr)
+	if !strings.HasPrefix(s, "bytes ") {
+		return -1
+	}
+	rest := s[len("bytes "):]
+	i := strings.IndexByte(rest, '-')
+	if i <= 0 {
+		return -1
+	}
+	n, err := strconv.ParseInt(rest[:i], 10, 64)
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
+}
+
+// streamSegment 下不加密分段：.tmp 保存原始远端字节（含可能的伪装头），中断重试时按已有大小用 Range 续传，
+// 下完整后再去头原子发布到 dst。这样重试既不重复下载已落盘字节，也不会因去头偏移算错拼坏内容。
+// 超时用空闲看门狗而非固定总时长：海外慢节点下一个几 MB 大分段可能要一两分钟，砍掉重下只会反复浪费流量。
+func streamSegment(ctx context.Context, fetch Fetcher, u, dst string, ts bool) (int64, error) {
+	tmp := dst + ".tmp"
+	var have int64
+	if st, err := os.Stat(tmp); err == nil {
+		have = st.Size()
+	}
+	if have > maxSegBytes {
+		os.Remove(tmp)
+		have = 0
+	}
+	cctx, cancel := context.WithTimeout(ctx, segTotalTimeout)
 	defer cancel()
+	idle := time.AfterFunc(segIdleTimeout, cancel)
+	defer idle.Stop()
+
+	var (
+		resp *http.Response
+		flag int
+	)
+	// 续传响应起点无法确认或服务端报 416 时，当次内部立刻清掉残片补发一次无 Range 全量请求自我纠偏，
+	// 不白等退避也不消耗外层重试次数；连续两次不规范才交外层 fetchSegment 重试。
+	for round := 0; ; round++ {
+		rng := ""
+		if have > 0 {
+			rng = fmt.Sprintf("bytes=%d-", have)
+		}
+		var err error
+		resp, err = fetch(cctx, u, rng)
+		if err != nil {
+			return 0, err
+		}
+		okMode := true
+		switch resp.StatusCode {
+		case http.StatusOK:
+			// 服务端忽略 Range 返回全量：从头覆盖写，不能往旧内容后面追加
+			have = 0
+			flag = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		case http.StatusPartialContent:
+			start := contentRangeStart(resp.Header.Get("Content-Range"))
+			switch {
+			case rng != "" && start == have:
+				flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+			case start == 0 || (rng == "" && start < 0):
+				// 内容从 0 开始（或未请求 Range 且未给 Content-Range）：覆盖写不会拼错
+				have = 0
+				flag = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+			default:
+				okMode = false
+			}
+		case http.StatusRequestedRangeNotSatisfiable:
+			// 上次恰好下满 100% 才断线时，续传起点等于总长会收到 416；服务端给了总长且与本地一致就直接落盘，别删了重下
+			cr := resp.Header.Get("Content-Range")
+			if have > 0 && strings.Contains(cr, "*/") && rangeTotal(cr) == have {
+				resp.Body.Close()
+				return finalizeSegment(tmp, dst, ts, have)
+			}
+			okMode = false
+		default:
+			resp.Body.Close()
+			return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if okMode {
+			break
+		}
+		resp.Body.Close()
+		if round >= 1 {
+			return 0, errors.New("分段续传起点无法确认")
+		}
+		os.Remove(tmp)
+		have = 0
+	}
+	defer resp.Body.Close()
+
+	f, err := os.OpenFile(tmp, flag, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	ir := &idleReader{r: resp.Body, idle: idle, d: segIdleTimeout}
+	buf := make([]byte, 64<<10)
+	total := have
+	var readErr error
+	for total <= maxSegBytes {
+		n, rerr := ir.Read(buf)
+		if n > 0 {
+			wn, werr := f.Write(buf[:n])
+			total += int64(wn)
+			if werr != nil {
+				readErr = werr
+				break
+			}
+			if wn != n {
+				readErr = io.ErrShortWrite
+				break
+			}
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				readErr = rerr
+			}
+			break
+		}
+	}
+	cerr := f.Close()
+	switch {
+	case readErr != nil:
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, readErr // 保留 .tmp 已落盘字节，下一轮重试从这里续传
+	case total > maxSegBytes:
+		return 0, errors.New("内容大得不正常")
+	case total == 0:
+		return 0, errors.New("内容是空的")
+	case cerr != nil:
+		return 0, cerr
+	}
+	return finalizeSegment(tmp, dst, ts, total)
+}
+
+// finalizeSegment 把下完整的原始 .tmp 去伪装头后原子发布到 dst（句柄先关闭再改名/删除，兼容 Windows 文件锁）
+func finalizeSegment(tmp, dst string, ts bool, total int64) (int64, error) {
+	if !ts {
+		return total, os.Rename(tmp, dst)
+	}
+	tf, err := os.Open(tmp)
+	if err != nil {
+		return 0, err
+	}
+	head := make([]byte, 64<<10)
+	hn, err := io.ReadFull(tf, head)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		tf.Close()
+		return 0, err
+	}
+	skip := int64(hn - len(stripToTS(head[:hn])))
+	if skip == 0 {
+		tf.Close()
+		if err := os.Rename(tmp, dst); err != nil {
+			return 0, err
+		}
+		return total, nil
+	}
+	clean := dst + ".clean"
+	out, err := os.Create(clean)
+	if err != nil {
+		tf.Close()
+		return 0, err
+	}
+	if _, err = tf.Seek(skip, io.SeekStart); err == nil {
+		_, err = io.Copy(out, tf)
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if cerr := tf.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(clean, dst)
+	}
+	if err != nil {
+		os.Remove(clean)
+		return 0, err
+	}
+	if err := os.Remove(tmp); err != nil {
+		return 0, err
+	}
+	return total - skip, nil
+}
+
+// fetchAll 取整个内容（空闲看门狗限时、最多 limit 字节），用于密钥和需整体解密的加密分段
+func fetchAll(ctx context.Context, fetch Fetcher, u string, limit int64) ([]byte, error) {
+	cctx, cancel := context.WithTimeout(ctx, segTotalTimeout)
+	defer cancel()
+	idle := time.AfterFunc(segIdleTimeout, cancel)
+	defer idle.Stop()
 	resp, err := fetch(cctx, u, "")
 	if err != nil {
 		return nil, err
@@ -391,13 +547,14 @@ func fetchAll(ctx context.Context, fetch Fetcher, u string, limit int64) ([]byte
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	ir := &idleReader{r: resp.Body, idle: idle, d: segIdleTimeout}
 	var b []byte
 	if cl := resp.ContentLength; cl > 0 && cl <= limit {
 		// 知道多大就一次分配好（io.ReadAll 边读边翻倍扩容，大分段会多占一倍内存）
 		b = make([]byte, cl)
-		_, err = io.ReadFull(resp.Body, b)
+		_, err = io.ReadFull(ir, b)
 	} else {
-		b, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		b, err = io.ReadAll(io.LimitReader(ir, limit+1))
 	}
 	if err != nil {
 		return nil, err

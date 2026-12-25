@@ -101,7 +101,17 @@ func (a *Acceleration) channels() []Channel {
 		}
 	}
 	var out []Channel
-	// 各通道轮流领工人，避免盒子的 8 个位置先把小块全领完、手机一直闲着。
+	if a != nil && a.enabled() && a.BoxParallel > 0 {
+		// HLS 分段加速：盒子直连通道排前优先拿共享槽位，手机代取只在总槽位有富余时补位。
+		// 盒子直连本身能通只是单流慢时，手机中转共用同一家庭出口，不该挤占盒子直连名额。
+		for _, c := range list {
+			for i := 0; i < c.limit && len(out) < total; i++ {
+				out = append(out, c.ch)
+			}
+		}
+		return out
+	}
+	// MP4 等默认模式：各通道轮流领工人，避免盒子的 8 个位置先把小块全领完、手机一直闲着。
 	for round := 0; len(out) < total; round++ {
 		added := false
 		for _, c := range list {
@@ -163,7 +173,9 @@ type dynamicResult struct {
 func runDynamic(ctx context.Context, a *Acceleration, items []int, base Fetcher, work func(context.Context, int, Fetcher) error) error {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan dynamicResult, maxAllParallel)
+	// 缓冲须大于单集可能的最大并发工人：多集共享 Slots 时主循环可能阻塞在等槽位上，
+	// 这期间在飞工人完成的结果必须都能进队列，否则工人占着槽位等发送会形成死锁。
+	results := make(chan dynamicResult, 64)
 	var wg sync.WaitGroup
 	var firstErr error
 	next, active := 0, 0

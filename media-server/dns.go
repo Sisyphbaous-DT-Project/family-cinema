@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -66,7 +67,81 @@ func ResolveDHTBootstrap(network string) ([]*net.UDPAddr, error) {
 
 var errNoBootstrap = errors.New("DHT 引导节点全部解析失败")
 
-// dialWithDNS 自定义拨号：用公共 DNS 解析域名后连接
+const (
+	dnsCacheTTL    = 60 * time.Second
+	badIPCooldown  = 60 * time.Second
+	dialIPTimeout  = 6 * time.Second
+	maxParallelIPs = 4
+)
+
+type dnsLookupCall struct {
+	done chan struct{}
+	ips  []net.IP
+	err  error
+}
+
+var dnsState = struct {
+	sync.Mutex
+	items  map[string]dnsCacheItem
+	calls  map[string]*dnsLookupCall
+	badIPs map[string]time.Time
+	rr     int
+}{
+	items:  map[string]dnsCacheItem{},
+	calls:  map[string]*dnsLookupCall{},
+	badIPs: map[string]time.Time{},
+}
+
+type dnsCacheItem struct {
+	ips []net.IP
+	exp time.Time
+}
+
+// lookupIPCached 带短 TTL 缓存和并发合并的公共 DNS 查询，避免每新建一条连接都发一次 UDP 查询
+func lookupIPCached(ctx context.Context, host string) ([]net.IP, error) {
+	dnsState.Lock()
+	if it, ok := dnsState.items[host]; ok && time.Now().Before(it.exp) {
+		out := append([]net.IP(nil), it.ips...)
+		dnsState.Unlock()
+		return out, nil
+	}
+	if call, ok := dnsState.calls[host]; ok {
+		dnsState.Unlock()
+		select {
+		case <-call.done:
+			return append([]net.IP(nil), call.ips...), call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &dnsLookupCall{done: make(chan struct{})}
+	dnsState.calls[host] = call
+	dnsState.Unlock()
+
+	// 查询生命周期不绑单个调用方：一个调用方取消不应把正在等同一次查询的其他下载工位一起拖失败
+	lctx, lcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ips, err := customDNS.LookupIP(lctx, "ip4", host)
+	lcancel()
+
+	dnsState.Lock()
+	call.ips, call.err = ips, err
+	if err == nil && len(ips) > 0 {
+		dnsState.items[host] = dnsCacheItem{ips: append([]net.IP(nil), ips...), exp: time.Now().Add(dnsCacheTTL)}
+	}
+	delete(dnsState.calls, host)
+	close(call.done)
+	dnsState.Unlock()
+	return ips, err
+}
+
+func markIPBad(ip net.IP) {
+	dnsState.Lock()
+	dnsState.badIPs[ip.String()] = time.Now().Add(badIPCooldown)
+	dnsState.Unlock()
+}
+
+// dialWithDNS 自定义拨号：用公共 DNS 解析后轮换挑选候选 IP 并发连接。
+// 第一个连上的胜出后立即取消其余拨号，并在后台关闭迟到的连接，不泄漏 ESTABLISHED 套接字。
 func dialWithDNS(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -77,36 +152,78 @@ func dialWithDNS(ctx context.Context, network, addr string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
 	}
-	ips, err := customDNS.LookupIP(ctx, "ip4", host)
-	if err != nil {
+	ips, err := lookupIPCached(ctx, host)
+	if err != nil || len(ips) == 0 {
 		// 兜底走系统解析（宿主机有 resolv.conf 时）
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
 	}
-	if len(ips) == 0 {
-		var d net.Dialer
-		return d.DialContext(ctx, network, addr)
+	now := time.Now()
+	var fresh []net.IP
+	for _, ip := range ips {
+		dnsState.Lock()
+		until, bad := dnsState.badIPs[ip.String()]
+		dnsState.Unlock()
+		if !(bad && now.Before(until)) {
+			fresh = append(fresh, ip)
+		}
 	}
-	// 并发尝试前 3 个 IP
+	pool := fresh
+	if len(pool) == 0 {
+		pool = ips
+	}
+	// 轮转起点：即使 DNS 返回顺序固定，也不会永远只拨列表前几个 IP
+	dnsState.Lock()
+	start := dnsState.rr % len(pool)
+	dnsState.rr++
+	dnsState.Unlock()
+	ordered := make([]net.IP, 0, min(maxParallelIPs, len(pool)))
+	for i := 0; i < len(pool) && len(ordered) < maxParallelIPs; i++ {
+		ordered = append(ordered, pool[(start+i)%len(pool)])
+	}
+	return dialCandidates(ctx, network, port, ordered)
+}
+
+// dialCandidates 并发拨号候选 IP：第一个连上的胜出并立即取消其余拨号，
+// 后台收齐并关闭其余迟到成功的连接，避免 ESTABLISHED 套接字泄漏。
+func dialCandidates(ctx context.Context, network, port string, ordered []net.IP) (net.Conn, error) {
 	type result struct {
 		conn net.Conn
+		ip   net.IP
 		err  error
 	}
-	ch := make(chan result, len(ips))
-	for _, ip := range ips[:min(3, len(ips))] {
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	n := len(ordered)
+	ch := make(chan result, n)
+	for _, ip := range ordered {
 		go func(ip net.IP) {
-			var d net.Dialer
-			c, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			ch <- result{c, err}
+			d := net.Dialer{Timeout: dialIPTimeout}
+			c, err := d.DialContext(cctx, network, net.JoinHostPort(ip.String(), port))
+			ch <- result{c, ip, err}
 		}(ip)
 	}
 	var lastErr error
-	for range ips[:min(3, len(ips))] {
+	for i := 0; i < n; i++ {
 		r := <-ch
 		if r.err == nil {
+			cancel()
+			if left := n - i - 1; left > 0 {
+				go func() {
+					for range left {
+						if rr := <-ch; rr.conn != nil {
+							rr.conn.Close()
+						}
+					}
+				}()
+			}
 			return r.conn, nil
 		}
+		markIPBad(r.ip)
 		lastErr = r.err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("没有可连接的候选地址")
 	}
 	return nil, lastErr
 }

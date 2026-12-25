@@ -103,6 +103,9 @@ func newEpisodeAcceleration(t *animeDLTask, sl *animeDLSlot, target hls.Target) 
 			for _, node := range animeDL.api.RelayNodes() {
 				relayTarget := target
 				relayTarget.Relay = "http://" + net.JoinHostPort(node.Addr, strconv.Itoa(node.Port)) + "/relay"
+				if target.Relay != "" && target.Relay == relayTarget.Relay {
+					continue // 目标本身已由这台手机代取，box 通道已经走它，不再叠一层代取通道
+				}
 				relayTarget.RelayToken = node.Token
 				channels = append(channels, dl.Channel{
 					ID: node.ID, Phone: true,

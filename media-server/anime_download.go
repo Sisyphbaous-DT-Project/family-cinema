@@ -57,7 +57,8 @@ type animeDLTask struct {
 	// 已经点了重试、还没轮到开始的集（受 animeDL.mu 保护）：防止连点两次把同一集排两遍
 	retrying   map[string]bool
 	accel      atomic.Bool   // 下载中也可切换；每集下一拍读取
-	accelSlots chan struct{} // 同一任务的两集共享 16 路总额度
+	accelSlots chan struct{} // MP4 分块：同一任务的两集共享 16 路总额度
+	hlsSlots   chan struct{} // HLS 分段：同一任务的两集共享 32 路总额度
 }
 
 var animeDL struct {
@@ -244,7 +245,7 @@ func newAnimeDLTask(rule *rules.Rule, ref, title, category, dir string, eps []an
 			AnimeRule: rule.Name, AnimeRef: ref, AnimeFiles: files,
 		},
 		rule: rule.Name, ruleObj: rule, ref: ref, eps: eps, ctx: ctx, cancel: cancel, queued: true,
-		wake: make(chan struct{}, 1), retrying: map[string]bool{}, accelSlots: make(chan struct{}, 16),
+		wake: make(chan struct{}, 1), retrying: map[string]bool{}, accelSlots: make(chan struct{}, 16), hlsSlots: make(chan struct{}, 32),
 	}
 }
 
@@ -523,7 +524,7 @@ type AnimeActiveEp struct {
 	MergeFinal    bool    `json:"mergeFinal,omitempty"`
 }
 
-// animeDLParallel 同时下几集（和 Kazumi 一样 2 集；每集里再同时拉 3 个分段）。
+// animeDLParallel 同时下几集（2 集；未开加速时每集里同时拉 6 个分段，开加速后盒子直连可到 16 路）。
 // 一集在拼接（读写硬盘）时另一集照样在下（吃网络），比一集一集来快不少；再多容易被片源站限流。
 const animeDLParallel = 2
 
@@ -799,12 +800,16 @@ func runAnimeDLTask(t *animeDLTask) {
 			run.set(func() { sl.state = "running" })
 			work := filepath.Join(workRoot, strconv.Itoa(i))
 			out := filepath.Join(work, "out.mp4")
+			accel := newEpisodeAcceleration(t, sl, target)
+			if kind != "mp4" {
+				accel.Slots = t.hlsSlots
+			}
 			merge, err := dl.Download(t.ctx, dl.Options{
 				Fetch: func(ctx context.Context, rawURL, rng string) (*http.Response, error) {
 					return animeDL.api.Fetch(ctx, target, rawURL, rng)
 				},
-				Accel: newEpisodeAcceleration(t, sl, target),
-				URL:   target.URL, Kind: kind, AdBlock: target.AdBlock, WorkDir: work, Out: out, Parallel: 3,
+				Accel: accel,
+				URL:   target.URL, Kind: kind, AdBlock: target.AdBlock, WorkDir: work, Out: out, Parallel: 6,
 				MergeSlot: animeDLMergeSlot,
 				OnProgress: func(p dl.Progress) {
 					run.set(func() {

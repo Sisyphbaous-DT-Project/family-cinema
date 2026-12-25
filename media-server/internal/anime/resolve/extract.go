@@ -37,6 +37,24 @@ func IsDirectMedia(u string) bool {
 	return strings.HasSuffix(u, ".m3u8") || strings.HasSuffix(u, ".mp4")
 }
 
+// wrappedMediaURL 拆播放页包装地址 query 里的 url 参数（如 giriGiriLove 2.7 的 atom.php?url=<m3u8>）。
+// 只在参数值本身是以 .m3u8/.mp4 结尾的 http(s) 地址时返回，其余返回空串交由原静态/嗅探流程处理。
+func wrappedMediaURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	q := strings.TrimSpace(u.Query().Get("url"))
+	if !IsDirectMedia(q) {
+		return ""
+	}
+	qu, err := url.Parse(q)
+	if err != nil || (qu.Scheme != "http" && qu.Scheme != "https") || qu.Host == "" || qu.User != nil {
+		return ""
+	}
+	return q
+}
+
 // extractBraced 从 s[start]（必须是 '{'）开始取出配平的 JSON 对象文本，字符串里的括号不算
 func extractBraced(s string, start int) string {
 	depth, inStr, esc := 0, false, false

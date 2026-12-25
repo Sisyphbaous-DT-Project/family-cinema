@@ -433,3 +433,89 @@ func TestProbeFallbackReferer(t *testing.T) {
 		t.Fatalf("应依次尝试 Range、无 Range、补 Referer，实际请求 %d 次", calls)
 	}
 }
+
+func TestWrappedMediaURL(t *testing.T) {
+	m3u8 := "https://akua.test/zijian/01/playlist.m3u8?token=abc"
+	wrapped := "https://pl.test/addons/aplyer/atom.php?key=0&url=" + url.QueryEscape(m3u8)
+	if got := wrappedMediaURL(wrapped); got != m3u8 {
+		t.Fatalf("应解出 url 参数里的 m3u8: %q", got)
+	}
+	for _, bad := range []string{
+		"https://pl.test/play?url=" + url.QueryEscape("javascript:alert(1)"),
+		"https://pl.test/play?url=" + url.QueryEscape("https://akua.test/page.html"),
+		"https://pl.test/play?url=" + url.QueryEscape("http://user:pass@akua.test/01.m3u8"),
+		"https://pl.test/play/1.html",
+		"not-a-url",
+	} {
+		if got := wrappedMediaURL(bad); got != "" {
+			t.Errorf("不应拆出媒体地址: %q -> %q", bad, got)
+		}
+	}
+}
+
+// giriGiriLove 2.7 的 atom.php 播放页把真实 m3u8 放在 query 里：直接解包探测，无需手机嗅探、也不抓 atom.php 页面
+func TestResolveWrappedAtomURLSkipsSniff(t *testing.T) {
+	mux := http.NewServeMux()
+	atomHits := 0
+	m3u8Body := "#EXTM3U\n#EXTINF:4,\n0000.ts\n#EXT-X-ENDLIST\n"
+	mux.HandleFunc("/addons/aplyer/atom.php", func(w http.ResponseWriter, r *http.Request) {
+		atomHits++
+		io.WriteString(w, `<!DOCTYPE html><html><body><div id="APlayer"></div><script src="./atom.obfuscated.js"></script></body></html>`)
+	})
+	mux.HandleFunc("/zijian/01/playlist.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		io.WriteString(w, m3u8Body)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	r, _ := newResolver(newSite(t))
+	m3u8 := srv.URL + "/zijian/01/playlist.m3u8"
+	epURL := srv.URL + "/addons/aplyer/atom.php?key=0&url=" + url.QueryEscape(m3u8)
+	res := r.Resolve(context.Background(), &rules.Rule{Name: "giriGiriLove", BaseURL: srv.URL}, epURL, "")
+	if res.Status != "ok" || res.Via != "static" || res.Kind != "hls" {
+		t.Fatalf("无手机助手也应直接静态解析成功: %+v", res)
+	}
+	if atomHits != 0 {
+		t.Fatalf("直解成功不应再抓 atom.php 页面，实际请求 %d 次", atomHits)
+	}
+	target, err := r.Proxy.Signer.Verify(strings.TrimPrefix(res.PlayURL, hls.PathPrefix))
+	if err != nil || target.URL != m3u8 || target.Relay != "" {
+		t.Fatalf("解析结果应指向原始 m3u8 且盒子直连: %+v %v", target, err)
+	}
+}
+
+func TestProbeRetriesEmptyBodyAndSkips4xx(t *testing.T) {
+	s := newSite(t)
+	r, _ := newResolver(s)
+
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		if calls <= 2 {
+			return // CDN 偶发 200 空 body
+		}
+		io.WriteString(w, "#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n")
+	}))
+	defer srv.Close()
+	if _, err := r.probeTarget(context.Background(), hls.Target{URL: srv.URL + "/v.m3u8"}, true); err != nil {
+		t.Fatalf("200 空 body 后应重试成功: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("应在第 3 次探测成功，实际请求 %d 次", calls)
+	}
+
+	calls404 := 0
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls404++
+		http.NotFound(w, req)
+	}))
+	defer srv404.Close()
+	if _, err := r.probeTarget(context.Background(), hls.Target{URL: srv404.URL + "/v.m3u8"}, true); err == nil {
+		t.Fatal("404 应返回失败")
+	}
+	if calls404 != 1 {
+		t.Fatalf("404 属于明确拒绝不应重试，实际请求 %d 次", calls404)
+	}
+}
