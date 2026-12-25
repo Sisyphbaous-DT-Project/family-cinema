@@ -140,7 +140,13 @@ func (m *mediaProcManager) waitStable(job *mediaProcJob) error {
 			return nil
 		}
 		m.setJobStage(job, "processing", "等文件保存稳定后再处理", 0)
-		if err := mediaProcWait(job.ctx, m.minAge-age); err != nil {
+		// 睡眠时长封顶 minAge：开机时钟未校时（如 2015 年）时文件 mtime 会显得在未来的多年后，
+		// 若按 minAge-age 睡下去就是十几年的单调时钟 Timer，NTP 校时也唤不醒；按 minAge 周期醒来重查即可。
+		wait := m.minAge - age
+		if wait <= 0 || wait > m.minAge {
+			wait = m.minAge
+		}
+		if err := mediaProcWait(job.ctx, wait); err != nil {
 			return err
 		}
 	}

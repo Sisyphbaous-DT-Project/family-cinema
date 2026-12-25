@@ -101,15 +101,24 @@ func newEpisodeAcceleration(t *animeDLTask, sl *animeDLSlot, target hls.Target) 
 				},
 			}}
 			for _, node := range animeDL.api.RelayNodes() {
-				relayTarget := target
-				relayTarget.Relay = "http://" + net.JoinHostPort(node.Addr, strconv.Itoa(node.Port)) + "/relay"
-				if target.Relay != "" && target.Relay == relayTarget.Relay {
+				relayURL := "http://" + net.JoinHostPort(node.Addr, strconv.Itoa(node.Port)) + "/relay"
+				if target.Relay != "" && target.Relay == relayURL {
 					continue // 目标本身已由这台手机代取，box 通道已经走它，不再叠一层代取通道
 				}
-				relayTarget.RelayToken = node.Token
+				nodeID, fallbackToken := node.ID, node.Token
 				channels = append(channels, dl.Channel{
-					ID: node.ID, Phone: true,
+					ID: nodeID, Phone: true,
 					Fetch: func(ctx context.Context, rawURL, rng string) (*http.Response, error) {
+						relayTarget := base
+						relayTarget.Relay = relayURL
+						// 每次取手机最新轮询上报的 ticket：任务跑过一小时后旧 ticket 会过期，不能把 token 写死
+						relayTarget.RelayToken = fallbackToken
+						for _, cur := range animeDL.api.RelayNodes() {
+							if cur.ID == nodeID && cur.Token != "" {
+								relayTarget.RelayToken = cur.Token
+								break
+							}
+						}
 						return animeDL.api.Fetch(ctx, relayTarget, rawURL, rng)
 					},
 				})

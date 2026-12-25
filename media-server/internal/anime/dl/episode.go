@@ -201,8 +201,8 @@ func hlsDownload(ctx context.Context, opt Options, body string) (func() error, e
 	} else {
 		accel.NormalParallel = opt.Parallel
 		accel.BoxParallel = 16
-		accel.PhoneParallel = 2
-		accel.MaxParallel = 24
+		accel.PhoneParallel = 3
+		accel.MaxParallel = 32
 		accel.support(true)
 	}
 	err = runDynamic(ctx, accel, todo, opt.Fetch, func(cctx context.Context, i int, fetch Fetcher) error {

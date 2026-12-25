@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // Channel 一条下载通道：盒子直连，或某台手机代取。Fetch 不能改全局目标地址。
@@ -168,35 +169,109 @@ type dynamicResult struct {
 	err   error
 }
 
-// runDynamic 让各条通道动态领任务。手机通道失败只把这块重新排队，不连累整集；
-// 每块允许换通道重派一次，第二次仍失败才按整集失败处理。
+const maxItemRequeues = 3 // 单块跨通道换道重派上限（work 内部还各有重试），防坏块死循环
+
+// phoneCooldown 手机通道某块失败后暂停派新块的时间（冷却结束自动重新上岗，不整集拉黑）；var 便于测试缩短
+var phoneCooldown = 15 * time.Second
+
+// slotLease 只在拿到共享槽位后才返回 true；拿不到不阻塞主循环收结果，杜绝等槽死锁。
+func tryAcquireSlot(a *Acceleration) bool {
+	if a == nil || a.Slots == nil {
+		return true
+	}
+	select {
+	case a.Slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseSlot(a *Acceleration) {
+	if a != nil && a.Slots != nil {
+		<-a.Slots
+	}
+}
+
+// runDynamic 按通道配额维护各通道的在飞工人数：手机工人完成一块由手机岗位补人，不再被盒子顶替。
+// 手机失败改为短暂冷却后重新上岗（不整集拉黑），失败块避开刚失败的通道换道重派，最多换道 maxItemRequeues 次。
 func runDynamic(ctx context.Context, a *Acceleration, items []int, base Fetcher, work func(context.Context, int, Fetcher) error) error {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// 缓冲须大于单集可能的最大并发工人：多集共享 Slots 时主循环可能阻塞在等槽位上，
-	// 这期间在飞工人完成的结果必须都能进队列，否则工人占着槽位等发送会形成死锁。
 	results := make(chan dynamicResult, 64)
 	var wg sync.WaitGroup
 	var firstErr error
 	next, active := 0, 0
+	inFlight := map[string]int{}
 	var pending []int
-	reassigned := map[int]bool{}
-	badPhone := map[string]bool{}
-	start := func(ch Channel, idx int, accel bool) bool {
-		if a != nil && a.Slots != nil {
-			select {
-			case a.Slots <- struct{}{}:
-			case <-cctx.Done():
-				return false
+	requeues := map[int]int{}
+	avoid := map[int]map[string]bool{}
+	coolUntil := map[string]time.Time{}
+
+	type role struct {
+		ch    Channel
+		count int
+	}
+	desiredRoles := func() []role {
+		now := time.Now()
+		var out []role
+		idxOf := map[string]int{}
+		for _, ch := range a.channels() {
+			if ch.Phone {
+				if until, ok := coolUntil[ch.ID]; ok && now.Before(until) {
+					continue
+				}
+			}
+			if i, ok := idxOf[ch.ID]; ok {
+				out[i].count++
+			} else {
+				idxOf[ch.ID] = len(out)
+				out = append(out, role{ch: ch, count: 1})
 			}
 		}
+		return out
+	}
+
+	// 领取一个任务块：优先领 pending 中未被当前通道失败过的块；若剩余 pending 全部避开了当前通道但别的角色也接不了，则放开限制。
+	popItem := func(ch Channel) (int, bool) {
+		for i, idx := range pending {
+			if !avoid[idx][ch.ID] {
+				pending = append(pending[:i], pending[i+1:]...)
+				return idx, true
+			}
+		}
+		if next < len(items) {
+			idx := items[next]
+			next++
+			return idx, true
+		}
+		if len(pending) > 0 {
+			// 只剩当前通道避开的重派块：查看是否还有其他未避开且未冷却的角色能接
+			othersAvailable := false
+			avoidSet := avoid[pending[0]]
+			for _, ch2 := range a.channels() {
+				if ch2.ID != ch.ID && !avoidSet[ch2.ID] {
+					if until, ok := coolUntil[ch2.ID]; ch2.Phone && ok && time.Now().Before(until) {
+						continue
+					}
+					othersAvailable = true
+					break
+				}
+			}
+			if !othersAvailable {
+				delete(avoid, pending[0])
+			}
+		}
+		return 0, false
+	}
+
+	start := func(ch Channel, idx int, accel bool) {
 		active++
+		inFlight[ch.ID]++
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if a != nil && a.Slots != nil {
-				defer func() { <-a.Slots }()
-			}
+			defer releaseSlot(a)
 			fetch := ch.Fetch
 			if fetch == nil {
 				fetch = base
@@ -208,76 +283,91 @@ func runDynamic(ctx context.Context, a *Acceleration, items []int, base Fetcher,
 			}
 			results <- dynamicResult{index: idx, ch: ch, err: work(cctx, idx, countedFetch(a, ch, accel, fetch))}
 		}()
-		return true
+		if a != nil && a.OnStats != nil {
+			a.OnStats(active)
+		}
 	}
 
 	for active > 0 || next < len(items) || len(pending) > 0 {
 		if firstErr != nil || cctx.Err() != nil {
 			break
 		}
-		var channels []Channel
-		for _, ch := range a.channels() {
-			if !badPhone[ch.ID] {
-				channels = append(channels, ch)
+		// 每轮每个角色最多补 1 人再轮下一个，公平交错占用共享槽，盒子不会先把槽吃光而饿死手机岗位。
+		startedRound := false
+		for {
+			progressed := false
+			for _, r := range desiredRoles() {
+				if firstErr != nil || cctx.Err() != nil || next >= len(items) && len(pending) == 0 {
+					break
+				}
+				if inFlight[r.ch.ID] >= r.count {
+					continue
+				}
+				idx, ok := popItem(r.ch)
+				if !ok {
+					continue
+				}
+				if !tryAcquireSlot(a) {
+					pending = append(pending, idx)
+					continue
+				}
+				// 盒子的第一条通道是普通下载，其余盒子和手机工人都计入加速贡献。
+				accel := a.enabled() && (r.ch.Phone || r.ch.ID != "box" || active > 0)
+				start(r.ch, idx, accel)
+				progressed, startedRound = true, true
 			}
-		}
-		for _, ch := range channels {
-			// channels 是目标工人数，不是每收到一个结果就再新增一批工人。
-			// 必须限制总在飞数，否则完成结果可能塞满队列、工人持着共享额度等发送，形成死锁。
-			if active >= len(channels) {
+			if !progressed {
 				break
-			}
-			if next >= len(items) && len(pending) == 0 {
-				break
-			}
-			var idx int
-			if len(pending) > 0 {
-				idx, pending = pending[0], pending[1:]
-			} else {
-				idx, next = items[next], next+1
-			}
-			// 盒子的第一条通道是普通下载，其余盒子和手机工人都计入加速贡献。
-			accel := a.enabled() && (ch.Phone || ch.ID != "box" || active > 0)
-			if !start(ch, idx, accel) {
-				break
-			}
-			if a != nil && a.OnStats != nil {
-				a.OnStats(active)
 			}
 		}
 		if active == 0 {
-			break
-		}
-		res := <-results
-		active--
-		if a != nil && a.OnStats != nil {
-			a.OnStats(active)
-		}
-		if res.err == nil {
-			continue
-		}
-		if res.ch.Phone {
-			badPhone[res.ch.ID] = true
-		}
-		canRetryElsewhere := res.ch.Phone
-		for _, ch := range channels {
-			if ch.ID != res.ch.ID && !badPhone[ch.ID] {
-				canRetryElsewhere = true
-				break
+			if !startedRound {
+				// 还有任务没派出去，只是共享槽暂时被别的集占满：短等再试，绝不提前退出漏块
+				select {
+				case <-cctx.Done():
+				case <-time.After(20 * time.Millisecond):
+				}
 			}
-		}
-		if !reassigned[res.index] && canRetryElsewhere {
-			reassigned[res.index] = true
-			pending = append([]int{res.index}, pending...)
 			continue
 		}
-		firstErr = res.err
-		cancel()
+		select {
+		case res := <-results:
+			active--
+			inFlight[res.ch.ID]--
+			if a != nil && a.OnStats != nil {
+				a.OnStats(active)
+			}
+			if res.err != nil {
+				if res.ch.Phone {
+					coolUntil[res.ch.ID] = time.Now().Add(phoneCooldown)
+				}
+				if avoid[res.index] == nil {
+					avoid[res.index] = map[string]bool{}
+				}
+				avoid[res.index][res.ch.ID] = true
+				requeues[res.index]++
+				if requeues[res.index] > maxItemRequeues {
+					firstErr = res.err
+					cancel()
+				} else {
+					pending = append(pending, res.index)
+				}
+			}
+		case <-cctx.Done():
+		}
 	}
 	cancel()
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return err
+	wgDone := make(chan struct{})
+	go func() { wg.Wait(); close(wgDone) }()
+	for {
+		select {
+		case <-wgDone:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return firstErr
+		case <-results:
+			// 取消退出阶段持续收走工人的收尾结果，任何并发上限下都不会卡在 wg.Wait()
+		}
 	}
-	return firstErr
 }

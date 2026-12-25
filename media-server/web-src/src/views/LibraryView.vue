@@ -93,7 +93,7 @@ const { tasks: serverTasks, refreshTasks } = useServerTasks()
 let activeBefore = -1
 watch(serverTasks, (list) => {
   const cards = list
-    .filter((t) => t.category === cat && (t.status === 'running' || t.status === 'processing'))
+    .filter((t) => t.kind !== 'media' && t.category === cat && (t.status === 'running' || t.status === 'processing'))
     .map((t) => ({
       taskId: t.id,
       kind: t.kind,

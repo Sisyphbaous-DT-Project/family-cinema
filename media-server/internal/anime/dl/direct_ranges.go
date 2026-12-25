@@ -15,6 +15,19 @@ import (
 
 const directChunkSize = 8 << 20
 
+// 慢流检测阈值（var 便于测试缩短）：开启加速时分块在这段时间增量低于 minBytes 就取消并换通道
+var (
+	directSlowCheckAfter = 8 * time.Second
+	directSlowMinBytes   = int64(1 << 20)
+)
+
+func errOrDefault(err error) error {
+	if err != nil {
+		return err
+	}
+	return errors.New("下载未完成")
+}
+
 // directRanged 把完整视频切成若干 8MiB 小块。没开加速时只有盒子一个工人；
 // 打开加速后，同一集的未完成小块会动态分给盒子和在线手机，不需要停掉原任务。
 func directRanged(ctx context.Context, opt Options, u string) (func() error, error) {
@@ -114,9 +127,11 @@ func directRanged(ctx context.Context, opt Options, u string) (func() error, err
 				lastReport := time.Now()
 				idle := time.AfterFunc(time.Minute, cancelAttempt)
 				var slow *time.Timer
+				var slowCancelled atomic.Bool
 				if opt.Accel.enabled() && attempt < 2 {
-					slow = time.AfterFunc(8*time.Second, func() {
-						if c.done.Load()-done < 1<<20 {
+					slow = time.AfterFunc(directSlowCheckAfter, func() {
+						if c.done.Load()-done < directSlowMinBytes {
+							slowCancelled.Store(true)
 							cancelAttempt()
 						}
 					})
@@ -157,6 +172,12 @@ func directRanged(ctx context.Context, opt Options, u string) (func() error, err
 				}
 				if err == nil && written != want {
 					err = errors.New("分段下载不完整")
+				}
+				if slowCancelled.Load() && cctx.Err() == nil {
+					// 慢流主动断开是为了换一条更快的通道：直接交回 runDynamic 换道重派，
+					// 不要在同一条慢通道里原地取消重下、白烧本地重试次数。
+					report()
+					return fmt.Errorf("第 %d 块通道速度偏慢，换通道下载：%w", index+1, errOrDefault(err))
 				}
 			}
 			cancelAttempt()

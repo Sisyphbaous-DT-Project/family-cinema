@@ -58,7 +58,7 @@ type animeDLTask struct {
 	retrying   map[string]bool
 	accel      atomic.Bool   // 下载中也可切换；每集下一拍读取
 	accelSlots chan struct{} // MP4 分块：同一任务的两集共享 16 路总额度
-	hlsSlots   chan struct{} // HLS 分段：同一任务的两集共享 32 路总额度
+	hlsSlots   chan struct{} // HLS 分段：同一任务的两集共享 64 槽容量池（具体并发由盒子/手机各自岗位配额控制）
 }
 
 var animeDL struct {
@@ -245,7 +245,7 @@ func newAnimeDLTask(rule *rules.Rule, ref, title, category, dir string, eps []an
 			AnimeRule: rule.Name, AnimeRef: ref, AnimeFiles: files,
 		},
 		rule: rule.Name, ruleObj: rule, ref: ref, eps: eps, ctx: ctx, cancel: cancel, queued: true,
-		wake: make(chan struct{}, 1), retrying: map[string]bool{}, accelSlots: make(chan struct{}, 16), hlsSlots: make(chan struct{}, 32),
+		wake: make(chan struct{}, 1), retrying: map[string]bool{}, accelSlots: make(chan struct{}, 16), hlsSlots: make(chan struct{}, 64),
 	}
 }
 

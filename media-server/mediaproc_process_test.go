@@ -440,3 +440,38 @@ func waitMediaProcJob(t *testing.T, m *mediaProcManager, id string) *mediaProcJo
 	t.Fatal("等待媒体处理任务超时")
 	return nil
 }
+
+// 开机未校时（时钟在 2015）而硬盘文件 mtime 在 2026：首轮不能把睡眠时长算成十几年，
+// 应按 minAge 周期醒来重查，校时后立刻通过，而不是睡进一个 NTP 唤不醒的万年 Timer。
+func TestMediaProcWaitStableClockJumpTo2015(t *testing.T) {
+	m := newMediaProcTestManager(t)
+	m.minAge = 50 * time.Millisecond
+	dir := t.TempDir()
+	p := filepath.Join(dir, "clock.mp4")
+	if err := os.WriteFile(p, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	job := newMediaProcTestJob(p)
+	var calls atomic.Int32
+	m.now = func() time.Time {
+		if calls.Add(1) == 1 {
+			return time.Date(2015, 1, 1, 0, 0, 26, 0, time.UTC)
+		}
+		return time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.waitStable(job) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("校时后应正常通过稳定期检查: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		job.cancel()
+		t.Fatal("时钟在 2015 时睡进了超过 3 秒的定时器，未按 minAge 封顶")
+	}
+}
