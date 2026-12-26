@@ -10,7 +10,7 @@ interface Options {
   output: Size & { factor: number }
   mode: SuperResolutionMode
   frames: FrameSettings
-  failed: (effect: 'sr' | 'motion', cause: unknown) => void
+  failed: (effect: 'sr' | 'motion' | 'cadence', cause: unknown) => void
   report: (info: FrameInfo) => void
 }
 
@@ -28,6 +28,7 @@ export function framePlayback(options: Options) {
   let started = 0
   let running = false
   let reported = false
+  const motionFailure = (err: unknown) => failed(!supportsFrames || settings.cadence === 'off' ? 'motion' : 'cadence', err)
 
   function pause() {
     running = false
@@ -38,6 +39,7 @@ export function framePlayback(options: Options) {
     if (displayRequest != null) cancelAnimationFrame(displayRequest)
     videoRequest = displayRequest = undefined
     clock.reset()
+    renderer?.reset()
     draws = 0
     started = 0
     reported = false
@@ -78,7 +80,7 @@ export function framePlayback(options: Options) {
     try {
       draw(now)
       displayRequest = requestAnimationFrame(display)
-    } catch (err) { failed('motion', err) }
+    } catch (err) { motionFailure(err) }
   }
 
   function capture(now: number, metadata?: VideoFrameCallbackMetadata) {
@@ -88,16 +90,17 @@ export function framePlayback(options: Options) {
       if (video.videoWidth !== sourceWidth || video.videoHeight !== sourceHeight) { pause(); return }
       try {
         if (renderer?.busy()) { schedule(); return }
-      } catch (err) { failed('motion', err); return }
+      } catch (err) { motionFailure(err); return }
       try {
         scaler?.render()
       } catch (err) { failed('sr', err); return }
       if (renderer && metadata) {
         try {
           const slot = clock.push(metadata.mediaTime, metadata.presentedFrames, video.playbackRate)
-          renderer.capture(scaler ? sr : video, slot)
+          renderer.capture(scaler ? sr : video, slot, clock.tracksMotion(settings, video.playbackRate),
+            clock.sourceRate * video.playbackRate)
           if (displayRequest == null) display(now)
-        } catch (err) { failed('motion', err); return }
+        } catch (err) { motionFailure(err); return }
       }
     }
     if (running) schedule()
@@ -122,7 +125,7 @@ export function framePlayback(options: Options) {
       try {
         renderer.capture(scaler ? sr : video, 0)
         renderer.draw({ from: 0, to: 0, phase: 0 })
-      } catch (err) { failed('motion', err) }
+      } catch (err) { motionFailure(err) }
     }
   }
 
@@ -134,9 +137,9 @@ export function framePlayback(options: Options) {
   try {
     if (settings.mode !== 'off') {
       if (!supportsFrames) throw new Error('缺少逐帧回调')
-      renderer = createFrameRenderer(motion, output)
+      renderer = createFrameRenderer(motion, output, { width: sourceWidth, height: sourceHeight }, settings.cadence)
     }
-  } catch (err) { dispose(); failed('motion', err); return }
+  } catch (err) { dispose(); motionFailure(err); return }
 
   return {
     pause, resume, still, dispose,

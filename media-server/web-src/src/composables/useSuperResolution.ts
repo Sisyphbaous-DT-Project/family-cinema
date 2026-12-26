@@ -29,6 +29,7 @@ export function useSuperResolution(
   const motionActive = ref(false)
   const srFailed = ref(false)
   const motionFailed = ref(false)
+  const cadenceFailed = ref(false)
   let session: ReturnType<typeof framePlayback>
   let key = ''
   let resizeTimer: ReturnType<typeof setTimeout> | undefined
@@ -89,15 +90,20 @@ export function useSuperResolution(
     sourceRate.value = 0
     release()
     srFailed.value = motionFailed.value = false
+    cadenceFailed.value = false
     picture.value = undefined
   }
 
-  function failed(effect: 'sr' | 'motion', cause: unknown) {
+  function failed(effect: 'sr' | 'motion' | 'cadence', cause: unknown) {
     console.warn('视频增强已回退', effect, cause)
-    if (effect === 'sr') {
+    if (effect === 'cadence') {
+      cadenceFailed.value = true
+      toast('此设备或片源暂时无法优化动画节奏')
+    } else if (effect === 'sr') {
       srFailed.value = true
       toast('当前设备或片源无法超分，已恢复原始分辨率')
     } else {
+      cadenceFailed.value = false
       motionFailed.value = true
       toast('当前设备或片源无法插帧，已恢复原帧率')
     }
@@ -123,14 +129,16 @@ export function useSuperResolution(
     if (!ready() || !v || !output || v.readyState < 2 || v.seeking || document.hidden ||
         document.pictureInPictureElement === v || !sr.value || !motion.value) return
     const model = srFailed.value ? 'off' : mode.value
-    const interpolation = motionFailed.value ? defaultFrames() : frames.value
+    const interpolation = motionFailed.value ? defaultFrames() : { ...frames.value }
+    if (cadenceFailed.value) interpolation.cadence = 'off'
     const enabled = interpolation.mode !== 'off'
     if (model === 'off' && !enabled) {
       release()
       measure()
       return
     }
-    const signature = [v.videoWidth, v.videoHeight, model, output.width, output.height, output.factor, enabled].join('/')
+    const signature = [v.videoWidth, v.videoHeight, model, output.width, output.height, output.factor,
+      enabled, enabled ? interpolation.cadence : 'off'].join('/')
     if (key === signature && session) {
       session.resume()
       return
@@ -187,11 +195,13 @@ export function useSuperResolution(
     sync()
   }
   function setFrames(next: FrameSettings) {
+    const reconfigure = cadenceFailed.value || next.cadence !== frames.value.cadence
     frames.value = frameSettings(next)
+    cadenceFailed.value = false
     motionFailed.value = false
     save()
     meter.value = undefined
-    if (session && motionActive.value && next.mode !== 'off') session.setRate(frames.value)
+    if (!reconfigure && session && motionActive.value && next.mode !== 'off') session.setRate(frames.value)
     else sync()
   }
   function reset() {
@@ -201,6 +211,7 @@ export function useSuperResolution(
     save()
     release()
     srFailed.value = motionFailed.value = false
+    cadenceFailed.value = false
     measure()
   }
 
@@ -248,7 +259,7 @@ export function useSuperResolution(
   })
 
   const controls = reactive({
-    mode, target, frames, picture, meter, sourceRate, srFailed, motionFailed, setResolution, setFrames, reset,
+    mode, target, frames, picture, meter, sourceRate, srFailed, motionFailed, cadenceFailed, setResolution, setFrames, reset,
   })
   return { controls, srActive, motionActive, sync, pause, resume: sync, stop, failed }
 }

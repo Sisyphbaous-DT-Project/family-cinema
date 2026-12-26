@@ -1,5 +1,5 @@
 // 纹理坐标沿视频从上向下，只有最后上屏时翻转。运动向量以分析层的像素为单位。
-const header = `#version 300 es
+export const header = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -13,7 +13,7 @@ void main() {
 }`
 
 // 只用 WebGL2 核心的 RGBA8。稀疏场用两通道，精细场再用 BA 存小数，解码与双线性插值可交换。
-const fragment = header + `
+export const fragment = header + `
 uniform vec2 unit;
 uniform sampler2D earlier, later;
 in vec2 uv;
@@ -26,6 +26,21 @@ vec4 encode(vec2 v) {
   return vec4(floor(z) / 255.0, fract(z));
 }
 vec2 decode(vec4 v) { return unpackV(v) + v.zw * 2.0; }
+bool cut(vec4 scene, vec4 total) {
+  return scene.b < 0.5 && ((scene.r < 0.38 && total.a > 0.14 && scene.g > 0.15) || total.a > 0.42);
+}
+`
+
+// 共用已上传的高清画面。两倍缩小时硬件双线性已覆盖整个像素足迹。
+export const reduceFrame = fragment + `
+void main() {
+  vec2 span = unit * vec2(textureSize(earlier, 0));
+  if (max(span.x, span.y) <= 2.01) { color = textureLod(earlier, uv, 0.0); return; }
+  vec2 d = unit * 0.25;
+  vec2 e = vec2(d.x, -d.y);
+  color = (textureLod(earlier, uv-d, 0.0) + textureLod(earlier, uv+d, 0.0)
+    + textureLod(earlier, uv-e, 0.0) + textureLod(earlier, uv+e, 0.0)) * 0.25;
+}
 `
 
 // 粗搜允许跨过大片背景，细搜还要在零附近重找一次，防止栅栏等周期纹理错开一格。
@@ -85,11 +100,12 @@ void main() {
   }
   float zero = score(texelFetch(forwardField, coarse ? ivec2(14, 9) : ivec2(47, 11), 0));
   vec2 pan = score(best) < zero * 0.94 ? offsetAt(round(best.xy * 255.0)) : vec2(0);
-  if (gl_FragCoord.x < 1.0) { color = encode(pan); return; }
+  if (coarse) { color = encode(pan); return; }
 
   vec2 mean = vec2(0), square = vec2(0);
   float flatArea = 0.0, product = 0.0, total = 0.0, cost = 0.0;
   float raw = 0.0, fixedCount = 0.0, moved = 0.0;
+  vec2 lower = vec2(1), upper = vec2(0);
   for (int i = 0; i < 180; i++) {
     vec2 p = fract((float(i) + 0.5) * vec2(0.410214, 0.7320508));
     vec2 q = p + pan * unit;
@@ -107,7 +123,11 @@ void main() {
     if (min(q.x, q.y) > 0.005 && max(q.x, q.y) < 0.995) {
       float gap = distanceRGB(a - textureLod(later, q, lod).rgb);
       cost += min(0.15, gap);
-      moved += float(gap < 0.012 && diff > 0.022);
+      if (gap < 0.012 && diff > 0.022) {
+        moved++;
+        lower = min(lower, p);
+        upper = max(upper, p);
+      }
       fixedCount += float(gap > 0.035 && diff < 0.008);
       total++;
     }
@@ -117,13 +137,22 @@ void main() {
   float corr = (product / 180.0 - mean.x * mean.y) / sqrt(max(1e-9, variance.x * variance.y));
   float gap = cost / max(1.0, total);
   raw /= 180.0;
-  float fit = gap < 0.0015 && raw > 0.003 && length(pan) > 0.5 ? 1.0 : 0.0;
+  // 平坦背景会让错误位移也有近零残差。少数集中在一起的支持点不能代表镜头。
+  vec2 extent = upper - lower;
+  bool localOnly = moved < 6.0 && max(extent.x, extent.y) < 0.25;
+  if (gl_FragCoord.x < 1.0) {
+    color = encode(localOnly && gap < 0.0015 ? vec2(0) : pan);
+    return;
+  }
+  float fit = !localOnly && gap < 0.0015 && raw > 0.003 && length(pan) > 0.5 ? 1.0 : 0.0;
   if (gap < 0.014 && moved > total * 0.33 && fixedCount < total * 0.25) fit = max(fit, 0.6);
-  bool flash = corr > 0.992 && raw > 0.008 && gap > raw * 0.55 && variance.x * variance.y > 1e-8;
+  // gap 单点已截到 0.15。大幅同向明暗变化还要看未截断的平均亮度差。
+  bool gain = corr > 0.995 && abs(mean.y-mean.x) > 0.9*raw;
+  bool flash = corr > 0.992 && raw > 0.008 && (gap > raw * 0.55 || gain) && variance.x * variance.y > 1e-8;
   color = vec4(corr, min(1.0, raw * 3.0), fit, flash ? 1.0 : 0.9 * flatArea / 180.0);
 }`
 
-const motion = fragment + `
+export const motion = fragment + `
 uniform sampler2D camera;
 bool simplePair() {
   vec4 scene = texelFetch(camera, ivec2(1, 0), 0);
@@ -351,14 +380,17 @@ void main() {
   color.z *= 1.75;
 }`
 
-// 先在中间时刻的运动图上反查轨迹，再从两张全分辨率原画取色。所有插值时刻共享同一个保护强度。
-export const compose = motion + `
+// 局部残差很小或粗细场指向不同物体时，保留精细轮廓。普通模式不编入节奏采样。
+export const compose = (correction = '') => motion + `
 uniform sampler2D vectors, region;
 uniform float phase;
-vec2 velocity(vec2 p, float risk) {
+${correction}
+vec2 velocity(vec2 p, float risk, out float localRisk) {
   vec2 v = decode(textureLod(vectors, p, 0.0));
-  vec2 broad = unpackV(textureLod(region, p, 0.0));
-  return mix(v, broad, risk) * unit;
+  vec4 data = textureLod(region, p, 0.0);
+  vec2 broad = unpackV(data);
+  localRisk = risk * smoothstep(0.015, 0.10, data.a) * (1.0 - smoothstep(2.0, 12.0, length(v - broad)));
+  return mix(v, broad, localRisk) * unit;
 }
 bool outside(vec2 p) { return any(lessThan(min(p, 1.0 - p), vec2(0))); }
 vec3 interpolate(vec2 p, vec2 v, float bias, out float gap) {
@@ -372,6 +404,9 @@ vec3 interpolate(vec2 p, vec2 v, float bias, out float gap) {
 }
 void main() {
   vec2 p = vec2(uv.x, 1.0 - uv.y);
+#ifdef CADENCE
+  if (retime(p)) return;
+#endif
   if (phase <= 0.0) { color = textureLod(earlier, p, 0.0); return; }
   if (phase >= 1.0) { color = textureLod(later, p, 0.0); return; }
   vec4 scene = texelFetch(camera, ivec2(1, 0), 0);
@@ -380,33 +415,112 @@ void main() {
     color = mix(textureLod(earlier, p, 0.0), textureLod(later, p, 0.0), phase);
     return;
   }
-  if (scene.b < 0.5 && ((scene.r < 0.38 && total.a > 0.14 && scene.g > 0.15) || total.a > 0.42)) {
+  if (cut(scene, total)) {
     color = phase < 0.5 ? textureLod(earlier, p, 0.0) : textureLod(later, p, 0.0);
     return;
   }
   vec2 pan = decode(texelFetch(camera, ivec2(0), 0)) * unit;
   float gap;
-  if (scene.b > 0.9) { color = vec4(interpolate(p, pan, phase, gap), 1); return; }
+  if (scene.b > 0.9) {
+    vec3 moved = interpolate(p, pan, phase, gap);
+    vec3 a = textureLod(earlier,p,0.0).rgb, b = textureLod(later,p,0.0).rgb;
+    float same = 1.0 - smoothstep(0.012,0.06,distanceRGB(a-b));
+    // 小字可能落在镜头采样点之间。两端不一致时，优先使用未被固定笔画盖住的一端。
+    if (gap > 0.025) {
+      vec2 pa = p - phase*pan, pb = p + (1.0-phase)*pan;
+      vec3 x = textureLod(earlier,pa,0.0).rgb, y = textureLod(later,pb,0.0).rgb;
+      float s0 = distanceRGB(x-textureLod(later,pa,0.0).rgb);
+      float s1 = distanceRGB(y-textureLod(earlier,pb,0.0).rgb);
+      if (s0 < 0.025 && s1 > s0 + 0.01 && !outside(pb)) moved = y;
+      if (s1 < 0.025 && s0 > s1 + 0.01 && !outside(pa)) moved = x;
+    }
+    // 原位不动还要验证该细节确实没跟镜头走，避免擦掉移过空白处的线。
+    if (same > 0.0 && distanceRGB(moved-a)>0.04 && !outside(p-pan) && !outside(p+pan)) {
+      float left = distanceRGB(textureLod(earlier,p-pan,0.0).rgb-b);
+      float right = distanceRGB(textureLod(later,p+pan,0.0).rgb-a);
+      float support = smoothstep(0.035,0.15,max(left,right));
+      moved = mix(moved,a,same*support);
+    }
+    color = vec4(moved,1);
+    return;
+  }
 
   // 大面积色块换形时，保留较近原画的线条和五官，同时继续沿平滑轨迹移动。
   float risk = smoothstep(0.036, 0.060, total.z) * smoothstep(0.10, 0.17, scene.g)
     * smoothstep(0.42, 0.50, scene.a) * smoothstep(0.001, 0.011, total.a);
   if (scene.b > 0.5) risk = 0.0;
-  vec2 v = velocity(p, risk);
-  v = velocity(p + (0.5 - phase) * v, risk);
-  float bias = mix(phase, phase < 0.5 ? 0.0 : 1.0, smoothstep(0.30, 0.83, risk));
+  float localRisk;
+  vec2 v = velocity(p, risk, localRisk);
+  v = velocity(p + (0.5 - phase) * v, risk, localRisk);
+  // 多层交叉时，局部细场也可能沿着错误的轮廓。只有宽场能明显对齐两端才改轨迹。
+  if (risk > 0.4) {
+    float fineGap, broadGap;
+    interpolate(p,v,phase,fineGap);
+    if (fineGap > 0.03) {
+      vec2 broad = unpackV(textureLod(region,p,0.0))*unit;
+      broad = unpackV(textureLod(region,p+(0.5-phase)*broad,0.0))*unit;
+      interpolate(p,broad,phase,broadGap);
+      v = mix(v,broad,smoothstep(0.03,0.16,fineGap-broadGap));
+      localRisk = max(localRisk,risk*smoothstep(0.05,0.22,fineGap));
+    }
+  }
+  float bias = mix(phase, smoothstep(0.32, 0.68, phase), smoothstep(0.30, 0.83, localRisk));
   vec3 result = interpolate(p, v, bias, gap);
+  if (scene.b < 0.5 && gap > 0.05 && localRisk < 0.3) {
+    // 交界处的双线性位移可能不属于任何一层。仅在两端颜色不符时重试附近的轨迹。
+    vec2 mid = p + (0.5-phase)*v;
+    float low = gap;
+    vec3 alternative = result;
+    for (int i=0; i<4; ++i) {
+      vec2 dir = i==0 ? vec2(1,0) : i==1 ? vec2(-1,0) : i==2 ? vec2(0,1) : vec2(0,-1);
+      vec2 w = decode(textureLod(vectors,mid+dir*unit*3.0,0.0))*unit;
+      float error;
+      vec3 candidate = interpolate(p,w,bias,error);
+      float cost = error + min(0.06,length((v-w)/unit)*0.012);
+      if (cost < low) { low = cost; alternative = candidate; }
+    }
+    result = mix(result,alternative,0.8*smoothstep(0.02,0.12,gap-low));
+  }
+  if (scene.b < 0.5 && scene.a > 0.42 && length(v / unit) > 6.0) {
+    // 物体从固定轮廓后经过。沿运动方向看两侧的变化，沿垂线确认轮廓一直可见。
+    vec3 a = textureLod(earlier, p, 0.0).rgb;
+    vec3 b = textureLod(later, p, 0.0).rgb;
+    float fixedWeight = 1.0 - smoothstep(0.001, 0.007, distanceRGB(a-b));
+    if (fixedWeight > 0.0) {
+      vec2 dir = normalize(v / unit);
+      vec2 d = dir * clamp(length(v / unit) * 0.65, 10.0, 24.0) * unit;
+      vec2 k = vec2(-dir.y, dir.x) * unit * 2.5;
+      vec3 l0 = textureLod(earlier, p-d, 0.0).rgb, l1 = textureLod(later, p-d, 0.0).rgb;
+      vec3 r0 = textureLod(earlier, p+d, 0.0).rgb, r1 = textureLod(later, p+d, 0.0).rgb;
+      float contrast = max(min(distanceRGB(l0-a), distanceRGB(l1-b)), min(distanceRGB(r0-a), distanceRGB(r1-b)));
+      float side = max(distanceRGB(l0-l1), distanceRGB(r0-r1));
+      float evidence = distanceRGB(textureLod(earlier,p-k,0.0).rgb - textureLod(later,p-k,0.0).rgb)
+                     + distanceRGB(textureLod(earlier,p+k,0.0).rgb - textureLod(later,p+k,0.0).rgb);
+      result = mix(result, a, fixedWeight * smoothstep(0.05, 0.12, side) * smoothstep(0.05, 0.16, contrast)
+        * (1.0 - smoothstep(0.001, 0.012, evidence)));
+    }
+  }
   if (scene.b > 0.5) {
     // 横移镜头同时存在静止图层。只有邻域也不动时才固定内嵌字幕等细节。
     vec3 a = textureLod(earlier, p, 0.0).rgb;
     vec3 b = textureLod(later, p, 0.0).rgb;
-    vec2 k = unit * 2.5;
-    float here = distanceRGB(textureLod(earlier, p + k, 0.0).rgb - textureLod(later, p + k, 0.0).rgb)
-      + distanceRGB(textureLod(earlier, p - k, 0.0).rgb - textureLod(later, p - k, 0.0).rgb);
+    vec3 c0 = textureLod(earlier, p + unit, 0.0).rgb, c1 = textureLod(earlier, p - unit, 0.0).rgb;
+    float here = distanceRGB(c0 - textureLod(later, p + unit, 0.0).rgb)
+      + distanceRGB(c1 - textureLod(later, p - unit, 0.0).rgb);
     vec3 moved = interpolate(p, pan, phase, gap);
     result = mix(result, moved, 1.0 - smoothstep(0.004, 0.03, gap));
     float stationary = (1.0 - smoothstep(0.003, 0.016, distanceRGB(a - b))) * (1.0 - smoothstep(0.01, 0.08, here));
-    result = mix(result, a, stationary);
+    // 空白处可能恰好有细线穿过。验证两端都出现了同一条线，且它离开后的背景相符。
+    vec3 left = textureLod(later, p - phase * pan, 0.0).rgb;
+    vec3 right = textureLod(earlier, p + (1.0 - phase) * pan, 0.0).rgb;
+    float detail = max(max(distanceRGB(c0-a), distanceRGB(c1-a)), max(distanceRGB(left-a), distanceRGB(right-a)));
+    float both = min(distanceRGB(moved-left), distanceRGB(moved-right));
+    float crossing = (1.0 - smoothstep(0.01, 0.05, detail)) * smoothstep(0.04, 0.13, both)
+      * (1.0 - smoothstep(0.008, 0.03, gap));
+    float follows = 1.0 - smoothstep(0.025, 0.18, length(v-pan)/max(0.001,length(pan)));
+    float textureEdge = smoothstep(0.008, 0.04, max(distanceRGB(c0-a),distanceRGB(c1-a)));
+    float move = (1.0-textureEdge) * follows * (1.0-smoothstep(0.008,0.03,gap));
+    result = mix(result, a, stationary * (1.0 - max(crossing,move)));
   }
   color = vec4(result, 1);
 }`

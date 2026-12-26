@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import type { EnhancementControls } from '../../composables/useSuperResolution'
 import {
   defaultFrames, validRate,
-  type FrameMode, type OutputSize, type Size, type SuperResolutionMode,
+  type CadenceMode, type FrameMode, type OutputSize, type Size, type SuperResolutionMode,
 } from '../../composables/videoEnhancement'
 import Icon from '../m3/Icon.vue'
 
@@ -11,6 +11,7 @@ const props = defineProps<{ effects: EnhancementControls }>()
 const modes: [SuperResolutionMode, string][] = [['off', '关闭'], ['efficiency', '效率'], ['quality', '质量']]
 const targets: [OutputSize, string][] = [['auto', '自动'], [1080, '1080p'], [1440, '2K'], [2160, '4K']]
 const methods: [FrameMode, string][] = [['off', '关闭'], ['fps', '目标帧率'], ['factor', '插帧倍数']]
+const cadenceModes: [CadenceMode, string][] = [['off', '关闭'], ['auto', '自动'], ['strong', '强化']]
 const frames = computed(() => props.effects.frames)
 const fixed = computed(() => frames.value.mode === 'fps')
 const values = computed(() => fixed.value ? [30, 60, 90, 120] : [2, 3, 4, 5])
@@ -98,6 +99,18 @@ function apply() {
           目标 {{ rate(meter.target) }} 帧/秒<span v-if="meter.drawn"> · 绘制约 {{ meter.drawn }} 帧/秒</span>
         </template>
         <template v-else>播放后显示帧率，实际效果取决于设备和刷新率。</template>
+      </div>
+      <div class="head t-label-l"><span>动画节奏优化</span></div>
+      <div class="options" role="group" aria-label="动画节奏优化">
+        <button v-for="[cadence, label] in cadenceModes" :key="cadence" v-ripple type="button"
+          :aria-pressed="frames.cadence === cadence"
+          @click="effects.setFrames({ ...frames, cadence })">{{ label }}</button>
+      </div>
+      <div v-if="!effects.motionFailed" class="note t-body-s">
+        <template v-if="effects.cadenceFailed">节奏优化不可用，已恢复普通插帧。</template>
+        <template v-else-if="frames.cadence === 'strong'">扩大重复作画的补偿范围，快速动作可能稍晚或出现残影。</template>
+        <template v-else-if="frames.cadence === 'auto'">分区域识别一拍二、一拍三，让重复作画的动作更均匀。</template>
+        <template v-else>保留原来的动作节奏。看动画时可试试自动。</template>
       </div>
     </template>
     <div class="note t-body-s">超分和插帧按作品记忆，不改变播放速度。</div>

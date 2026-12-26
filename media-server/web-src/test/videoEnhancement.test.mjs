@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FrameClock } from '../src/composables/frameClock.ts'
-import { defaultFrames, frameSettings, pictureSize, resolutionPlan } from '../src/composables/videoEnhancement.ts'
+import { defaultFrames, frameSettings, motionSize, pictureSize, resolutionPlan } from '../src/composables/videoEnhancement.ts'
 
 const hd = { width: 1280, height: 720 }
 const full = { width: 1920, height: 1080 }
@@ -134,4 +134,53 @@ test('掉帧、换集和跳转丢弃旧画面，损坏的设置回到默认值',
     assert.equal(shot.from, shot.to)
   }
   assert.deepEqual(frameSettings({ mode: 'bad', factor: 0, fps: Infinity }), defaultFrames())
+})
+
+test('旧作品不自动开节奏优化，分析精度取原片，节奏不改目标帧率', () => {
+  assert.equal(frameSettings({ mode: 'factor', factor: 3 }).cadence, 'off')
+  assert.equal(frameSettings({ cadence: 'bad' }).cadence, 'off')
+  assert.deepEqual(motionSize(full), { width: 960, height: 540 })
+  assert.deepEqual(motionSize(hd), { width: 640, height: 360 })
+  const clock = new FrameClock()
+  for (const cadence of ['auto', 'strong']) {
+    const settings = frameSettings({ mode: 'factor', factor: 3, cadence })
+    assert.equal(settings.cadence, cadence)
+    clock.reset()
+    clock.push(0, 1)
+    assert.equal(clock.tracksMotion(settings, 1), false)
+    clock.push(1 / 24, 2)
+    assert.equal(clock.tracksMotion(settings, 1), true)
+    assert.equal(clock.target(settings, 1), 72)
+    assert.equal(clock.tracksMotion({ ...settings, mode: 'fps', fps: 24 }, 1), false)
+    clock.push(3 / 24, 3, 1.5)
+    assert.equal(clock.tracksMotion(settings, 1.5), false)
+    clock.push(4 / 24, 5)
+    assert.equal(clock.tracksMotion(settings, 1), false)
+  }
+})
+
+test('毫秒时间戳下按整倍刷新输出，连续跨格不重置，原画点仍能找到对应帧对', () => {
+  for (const speed of [1, 1.5]) for (const offset of [0, 0.0001, 0.004, 0.0082]) {
+    const clock = new FrameClock()
+    const settings = frameSettings({ mode: 'fps', fps: 60, cadence: 'auto' })
+    let count = 0, previous, endpoints = 0
+    const pts = []
+    for (let tick = 0; tick < 480; tick++) {
+      if (tick % 5 === 0) {
+        const serial = tick / 5
+        const time = Math.round(Math.floor(serial * speed) * 1000 / 24) / 1000
+        pts[clock.push(time, serial, speed)] = time
+        if (serial > 0) assert.ok(clock.sourceRate)
+      }
+      const sample = clock.sample(tick / 120 * speed + offset, speed, settings, 1000 + tick * 1000 / 120)
+      if (!sample || tick < 120) continue
+      if (previous != null) assert.equal(tick - previous, 2)
+      previous = tick
+      assert.ok(pts[sample.to] > pts[sample.from])
+      if (sample.phase === 0 || sample.phase === 1) endpoints++
+      count++
+    }
+    assert.equal(count, 180)
+    assert.ok(endpoints > 0)
+  }
 })

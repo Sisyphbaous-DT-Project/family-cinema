@@ -23,6 +23,7 @@ export class FrameClock {
   private lastTime = -Infinity
   private ordinal = 0
   private lastTick = 0
+  private lastOutput = 0
   private displayPeriod = 0
   private playhead = 0
   private delay = 0
@@ -32,12 +33,20 @@ export class FrameClock {
     return this.period ? 1 / this.period : 0
   }
 
+  // 断序、跨格或目标不高于原速时，不把缺失的输入当成重复作画。
+  tracksMotion(settings: FrameSettings, speed: number) {
+    const n = this.frames.length
+    return n >= 2 && this.frames[n - 1].index === this.frames[n - 2].index + 1 &&
+      (settings.mode === 'factor' || settings.fps > this.sourceRate * speed * 1.01)
+  }
+
   reset() {
     this.frames.length = 0
     this.period = 0
     this.ordinal = 0
     this.lastTime = -Infinity
     this.lastTick = 0
+    this.lastOutput = 0
     this.displayPeriod = 0
     this.delay = 0
     this.sparse = false
@@ -52,8 +61,10 @@ export class FrameClock {
       // 只在序号连续、时间差能对上整倍周期时识别这种节奏。真正断序仍然重置。
       if (speed > 1 && this.period && serial === prev.serial + 1) {
         const ratio = delta / this.period
-        if (Math.abs(ratio - 2) < 0.02) span = 2
-        else if (Math.abs(ratio - 0.5) < 0.005) this.period = delta
+        // 毫秒时间基下 42、83 也可能是正常的一格、两格组合。
+        const tolerance = Math.min(0.0021, this.period * 0.08)
+        if (Math.abs(ratio - 2) < 0.02 || Math.abs(delta - 2 * this.period) <= tolerance) span = 2
+        else if (Math.abs(ratio - 0.5) < 0.005 || Math.abs(delta * 2 - this.period) <= tolerance) this.period = delta
       }
       const step = delta / span
       // seek、循环、掉帧或变帧率突变时不跨越断点合成。
@@ -116,7 +127,19 @@ export class FrameClock {
       const maxDelay = this.playhead - frames[0].pts - margin
       this.delay = Math.max(0, Math.min(limit, maxDelay, Math.max(minDelay, next)))
     }
-    const time = Math.min(newest.pts, this.playhead - this.delay)
+    let time = Math.min(newest.pts, this.playhead - this.delay)
+    // 120 Hz → 60 等整除关系，只在取整边界附近防止一次早发、一次晚发。
+    // 需要校正漂移时仍以媒体时钟为准，不能预支还没收到的画面。
+    if (now && this.lastOutput && this.displayPeriod && settings.mode === 'fps' && !native) {
+      const ticks = 1 / (target * this.displayPeriod)
+      const next = this.lastTime + speed / target
+      if (ticks > 1.5 && Math.abs(ticks - Math.round(ticks)) < 0.02 &&
+          Math.abs(time - next) < this.displayPeriod * speed * 0.24 &&
+          next <= newest.pts && next >= frames[0].pts) {
+        if ((now - this.lastOutput) * 0.001 / this.displayPeriod < Math.round(ticks) - 0.5) return
+        time = next
+      }
+    }
     if (time <= this.lastTime || time < frames[0].pts) return
     let i = 0
     while (i + 1 < frames.length - 1 && time >= frames[i + 1].pts) i++
@@ -144,7 +167,15 @@ export class FrameClock {
       b = frames[i + 1]
       phase = (at - a.pts) / (b.pts - a.pts)
     }
-    return this.emit(a.pts + phase * (b.pts - a.pts), a.slot, b.slot, phase)
+    const at = a.pts + phase * (b.pts - a.pts)
+    const shot = this.emit(at, a.slot, b.slot, phase)
+    if (!shot) return
+    this.lastOutput = now ?? 0
+    // 节奏补偿可能延续到精确原画点，保留这对画面的身份。暂停静帧仍走单帧路径。
+    if (settings.cadence && settings.cadence !== 'off' && !native && shot.from === shot.to) {
+      return { from: a.slot, to: b.slot, phase: shot.from === b.slot ? 1 : 0 }
+    }
+    return shot
   }
 
   private emit(time: number, from: number, to: number, phase: number) {

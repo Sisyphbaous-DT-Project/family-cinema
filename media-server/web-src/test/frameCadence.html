@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>动画节奏回归</title>
+<p>使用 WebGL2 绘制 24 → 60 帧的合成动画，检查实际像素。测试期间会短暂使用显卡。</p>
+<button type="button">运行回归</button>
+<pre aria-live="polite"></pre>
+<script type="module">
+import { createFrameRenderer } from '../src/composables/frameRenderer'
+import { FrameClock } from '../src/composables/frameClock'
+
+async function checkCadence(period, tracking) {
+  const width = 384, height = 216
+  const src = Object.assign(document.createElement('canvas'), { width, height })
+  const ctx = src.getContext('2d')
+  const out = document.createElement('canvas')
+  const renderer = createFrameRenderer(out, { width, height }, { width, height }, 'auto')
+  const gl = out.getContext('webgl2')
+  const clock = new FrameClock()
+  const settings = { mode: 'fps', fps: 60, factor: 2, cadence: 'auto' }
+  // 非周期的色块整体每秒横移 120 像素。用像素真值同时检查原画点和补帧。
+  const pixel = (x, y) => 32 + ((Math.imul(x + 173 * y, 2654435761) >>> 13) % 192)
+  const result = new Uint8Array(48 * 4)
+  const stroke = new Uint8Array(18 * 4)
+  const readX = tracking ? 300 : 216
+  let serial = 0, checked = 0
+  try {
+    for (let tick = 0; tick < 64; tick++) {
+      if (tick % 8 === 0) await new Promise(requestAnimationFrame)
+      const t = tick / 60
+      if (serial / 24 <= t + 1e-9) {
+        // period 为 0 时每五格有两次换画，先持画两格、再持画三格。
+        const first = period ? serial - serial % period : serial - serial % 5 + (serial % 5 < 2 ? 0 : 2)
+        for (let y = 0; y < height / 4; y++) for (let x = 0; x < width / 4; x++) {
+          const a = pixel(x, y)
+          ctx.fillStyle = 'rgb(' + a + ',' + a + ',' + a + ')'
+          const shift = tracking ? serial * 4 + (y >= 18 && y < 36 ? first * 6 : 0) : first * 5
+          const left = (x * 4 + shift) % width
+          ctx.fillRect(left, y * 4, 4, 4)
+          if (left > width - 4) ctx.fillRect(left - width, y * 4, 4, 4)
+        }
+        if (period === 2 && !tracking) {
+          ctx.fillStyle = 'white'
+          ctx.fillRect(168, 168, 1, 18)
+        }
+        const slot = clock.push(serial / 24, serial)
+        renderer.capture(src, slot, serial++ > 0, 24)
+      }
+      const sample = clock.sample(t, 1, settings, t * 1000 + 1000)
+      if (!sample) continue
+      renderer.draw(sample)
+      gl.readPixels(readX, height - 1 - 102, 48, 1, gl.RGBA, gl.UNSIGNED_BYTE, result)
+      // 略过节奏锁定期。旧时钟等 1.2 格，完整摊开后还多保留 period-1 格位移。
+      if (tick < 39) continue
+      const shift = tracking ? (tick - 3) * 4 - 6 : (tick - 3) * 2 - ((period || 3) - 1) * 5
+      let error = 0
+      for (let i = 0; i < 48; i++) error += Math.abs(result[4*i] - pixel((readX+i-shift) >> 2, 25))
+      if (gl.getError() || error > 48 * 3) throw Error('第 ' + tick + ' 帧平均灰度误差 ' + (error / 48))
+      if (period === 2 && !tracking) {
+        gl.readPixels(168, height - 186, 1, 18, gl.RGBA, gl.UNSIGNED_BYTE, stroke)
+        if (stroke.some((v, i) => i % 4 === 0 && v < 180)) throw Error('第 ' + tick + ' 帧固定笔画变暗')
+      }
+      checked++
+    }
+    if (checked !== 25) throw Error('漏帧')
+  } finally { renderer.dispose() }
+}
+const button = document.querySelector('button')
+const log = document.querySelector('pre')
+button.onclick = async () => {
+  button.disabled = true
+  log.textContent = ''
+  try {
+    for (const [label, period, tracking] of [['一拍一', 1], ['一拍二与固定笔画', 2],
+      ['一拍三', 3], ['二三交替', 0], ['一拍二与同向运镜', 2, true]]) {
+      log.textContent += label + '…'
+      await checkCadence(period, tracking)
+      log.textContent += '通过\n'
+    }
+  } catch (error) {
+    log.textContent += error.message
+    throw error
+  } finally { button.disabled = false }
+}
+</script>
+</html>

@@ -17,6 +17,7 @@ go test -count=1 ./...
 cd web-src
 npm ci
 npm run typecheck
+node --test test/videoEnhancement.test.mjs
 npm run build
 
 cd ../../rescue-server
@@ -28,6 +29,8 @@ go test ./...
 cd ../android
 gradle --no-daemon assembleDebug
 ```
+
+画面增强的时序测试使用能直接加载 TypeScript 的 Node.js（例如 Node.js 24）。修改插帧或动画节奏时，在 `media-server/web-src` 运行 `npm run dev`，从终端显示的本地地址打开 `/test/frameCadence.html`，点击「运行回归」。该页使用 WebGL2 检查逐帧、二拍、三拍、二三交替、同向运镜和固定笔画的实际输出，运行时会短暂使用显卡。
 
 修改 ARMv7 或部署相关代码时，再执行对应交叉构建；修改 PanSou 补丁时，验证固定上游提交能够应用补丁并编译。
 

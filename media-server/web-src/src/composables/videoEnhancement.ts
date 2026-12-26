@@ -3,30 +3,39 @@ import type { PlayerPrefs } from './playerPrefs'
 export type SuperResolutionMode = 'off' | 'efficiency' | 'quality'
 export type OutputSize = 'auto' | 1080 | 1440 | 2160
 export type FrameMode = 'off' | 'fps' | 'factor'
+export type CadenceMode = 'off' | 'auto' | 'strong'
 export interface FrameSettings {
   mode: FrameMode
   fps: number
   factor: number
+  cadence: CadenceMode
 }
 export interface Size { width: number; height: number }
 
-export const defaultFrames = (): FrameSettings => ({ mode: 'off', fps: 60, factor: 2 })
+export const defaultFrames = (): FrameSettings => ({ mode: 'off', fps: 60, factor: 2, cadence: 'off' })
 
 export function validRate(mode: FrameMode, value: number) {
   return Number.isFinite(value) && value <= Number.MAX_SAFE_INTEGER && (mode === 'factor' ? value > 1 : value >= 1)
 }
 
 export function frameSettings(saved?: Partial<FrameSettings>): FrameSettings {
-  const { mode, fps, factor } = { ...defaultFrames(), ...saved }
+  const { mode, fps, factor, cadence } = { ...defaultFrames(), ...saved }
   return {
     mode: mode === 'fps' || mode === 'factor' ? mode : 'off',
     fps: validRate('fps', fps) ? fps : defaultFrames().fps,
     factor: validRate('factor', factor) ? factor : defaultFrames().factor,
+    cadence: cadence === 'auto' || cadence === 'strong' ? cadence : 'off',
   }
 }
 
 function scaled(size: Size, scale: number): Size {
   return { width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)) }
+}
+
+// 运动网格跟原片走。超分只改变最终取色精度，不随输出档位反复切换分析尺度。
+export function motionSize(source: Size): Size {
+  const level = Math.max(0, Math.round(Math.log2(Math.max(source.width, source.height) / 720)))
+  return scaled(source, 2 ** -level)
 }
 
 // contain 排除黑边。cover 先等比放大再裁切，不能只取裁切后剩下的宽高。
