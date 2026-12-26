@@ -184,6 +184,12 @@ func dialWithDNS(ctx context.Context, network, addr string) (net.Conn, error) {
 	return dialCandidates(ctx, network, port, ordered)
 }
 
+// dialCandidateIP 单候选 IP 拨号（var 便于测试注入受控的迟到连接）
+var dialCandidateIP = func(ctx context.Context, network, address string) (net.Conn, error) {
+	d := net.Dialer{Timeout: dialIPTimeout}
+	return d.DialContext(ctx, network, address)
+}
+
 // dialCandidates 并发拨号候选 IP：第一个连上的胜出并立即取消其余拨号，
 // 后台收齐并关闭其余迟到成功的连接，避免 ESTABLISHED 套接字泄漏。
 func dialCandidates(ctx context.Context, network, port string, ordered []net.IP) (net.Conn, error) {
@@ -198,8 +204,7 @@ func dialCandidates(ctx context.Context, network, port string, ordered []net.IP)
 	ch := make(chan result, n)
 	for _, ip := range ordered {
 		go func(ip net.IP) {
-			d := net.Dialer{Timeout: dialIPTimeout}
-			c, err := d.DialContext(cctx, network, net.JoinHostPort(ip.String(), port))
+			c, err := dialCandidateIP(cctx, network, net.JoinHostPort(ip.String(), port))
 			ch <- result{c, ip, err}
 		}(ip)
 	}

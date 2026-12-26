@@ -52,8 +52,7 @@ type animeDLTask struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	queued  bool
-	closing bool          // 已经收尾，不再接收追加的重试集（受 animeDL.mu 保护）
-	wake    chan struct{} // 追加重试集时叫醒正在收尾的下载工位
+	closing bool // 已经收尾，不再接收追加的重试集（受 animeDL.mu 保护）
 	// 已经点了重试、还没轮到开始的集（受 animeDL.mu 保护）：防止连点两次把同一集排两遍
 	retrying   map[string]bool
 	accel      atomic.Bool   // 下载中也可切换；每集下一拍读取
@@ -245,7 +244,7 @@ func newAnimeDLTask(rule *rules.Rule, ref, title, category, dir string, eps []an
 			AnimeRule: rule.Name, AnimeRef: ref, AnimeFiles: files,
 		},
 		rule: rule.Name, ruleObj: rule, ref: ref, eps: eps, ctx: ctx, cancel: cancel, queued: true,
-		wake: make(chan struct{}, 1), retrying: map[string]bool{}, accelSlots: make(chan struct{}, 16), hlsSlots: make(chan struct{}, 64),
+		retrying: map[string]bool{}, accelSlots: make(chan struct{}, 16), hlsSlots: make(chan struct{}, 64),
 	}
 }
 
@@ -318,10 +317,6 @@ func handleAnimeRetry(w http.ResponseWriter, r *http.Request) {
 			animeDL.mu.Unlock()
 			writeAnimeDLError(w, "这一集已经在队列里了，等它下完就行")
 			return
-		}
-		select {
-		case t.wake <- struct{}{}:
-		default:
 		}
 		animeDL.mu.Unlock()
 		startAnimeCover(dir, cover)
@@ -547,9 +542,10 @@ type animeDLSlot struct {
 }
 
 // animeDLRun 一个任务跑起来以后的汇总状态（受 animeDL.mu 保护）
+var animeDLAfterWorkersDoneHook func(*animeDLTask) // 测试钩子：每批下载工位汇合后、重查队列与关窗前调用；生产恒为 nil
+
 type animeDLRun struct {
 	t         *animeDLTask
-	finished  int   // 已结束的集（成功 + 失败）
 	bytesBase int64 // 已下好的集的总大小
 	active    []*animeDLSlot
 	lastBytes int64
@@ -564,7 +560,8 @@ func (r *animeDLRun) sync(x *TorrentTask) {
 		total = len(r.t.eps)
 	}
 	sort.Slice(r.active, func(i, j int) bool { return r.active[i].idx < r.active[j].idx })
-	sum, bytes := float64(r.finished), r.bytesBase
+	// 基数按去重的成功+失败文件数算，运行中重试同一集不会重复累加导致进度超过 100%
+	sum, bytes := float64(len(x.Files)+len(x.AnimeFailedFiles)), r.bytesBase
 	x.AnimeActive = x.AnimeActive[:0]
 	var parts []string
 	phone, downloading := false, false
@@ -667,7 +664,6 @@ func runAnimeDLTask(t *animeDLTask) {
 		fails = append(fails, sl.ep.Label+"："+msg)
 		mu.Unlock()
 		run.set(func() {
-			run.finished++
 			run.active = slices.DeleteFunc(run.active, func(a *animeDLSlot) bool { return a == sl })
 			if !slices.Contains(t.info.AnimeFailedFiles, sl.ep.File) {
 				t.info.AnimeFailedFiles = append(t.info.AnimeFailedFiles, sl.ep.File)
@@ -712,7 +708,6 @@ func runAnimeDLTask(t *animeDLTask) {
 				fail(sl, err.Error())
 			} else {
 				run.set(func() {
-					run.finished++
 					run.active = slices.DeleteFunc(run.active, func(a *animeDLSlot) bool { return a == sl })
 				})
 			}
@@ -730,7 +725,6 @@ func runAnimeDLTask(t *animeDLTask) {
 		})
 		mu.Unlock()
 		run.set(func() {
-			run.finished++
 			run.bytesBase += size
 			run.active = slices.DeleteFunc(run.active, func(a *animeDLSlot) bool { return a == sl })
 			if !slices.Contains(t.info.Files, sl.ep.File) {
@@ -762,13 +756,7 @@ func runAnimeDLTask(t *animeDLTask) {
 		for {
 			i := take()
 			if i < 0 {
-				// 可能刚有人点了"重试"：多等一拍，别急着收尾
-				select {
-				case <-t.wake:
-					continue
-				case <-time.After(300 * time.Millisecond):
-					return
-				}
+				return // 本批没有可领的集先退出，由外层汇合后统一重查是否有追加的重试
 			}
 			animeDL.mu.Lock()
 			ep := t.eps[i]
@@ -778,7 +766,6 @@ func runAnimeDLTask(t *animeDLTask) {
 			// 文件夹里已经有这一集（重试前其实下好了，或者老版本排过重复项）：当成完成，不再下一遍
 			if st, statErr := os.Stat(filepath.Join(t.info.TargetDir, ep.File)); statErr == nil && st.Size() > 0 {
 				run.set(func() {
-					run.finished++
 					run.bytesBase += st.Size()
 					if !slices.Contains(t.info.Files, ep.File) {
 						t.info.Files = append(t.info.Files, ep.File)
@@ -850,19 +837,47 @@ func runAnimeDLTask(t *animeDLTask) {
 			}
 		}
 	}
-	var wg sync.WaitGroup
-	for range min(animeDLParallel, len(t.eps)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			worker()
-		}()
+	// 下载工位全部退出后在汇合点统一重查队列：若关窗前收到追加重试就再起一批工位处理；
+	// 确认没有可处理的集才在同一临界区设 closing（与 handleAnimeRetry 同用 animeDL.mu 互斥），
+	// 此后到达的重试走新开任务分支，不会塞进已退出队列。
+	for {
+		mu.Lock()
+		nxt := next
+		mu.Unlock()
+		animeDL.mu.Lock()
+		batchN := len(t.eps) - nxt
+		animeDL.mu.Unlock()
+		if batchN > animeDLParallel {
+			batchN = animeDLParallel
+		}
+		if batchN < 1 {
+			batchN = 1
+		}
+		var wg sync.WaitGroup
+		for range batchN {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				worker()
+			}()
+		}
+		wg.Wait()
+		if h := animeDLAfterWorkersDoneHook; h != nil {
+			h(t)
+		}
+		mu.Lock()
+		nxt, stopNow := next, stop
+		mu.Unlock()
+		animeDL.mu.Lock()
+		hasMore := t.ctx.Err() == nil && !stopNow && nxt < len(t.eps)
+		if !hasMore {
+			t.closing = true
+		}
+		animeDL.mu.Unlock()
+		if !hasMore {
+			break
+		}
 	}
-	wg.Wait()
-	// 所有下载工位都退出了：之后再点"重试"就新开任务，不再往这个任务里塞
-	animeDL.mu.Lock()
-	t.closing = true
-	animeDL.mu.Unlock()
 	close(merges)
 	mergeWG.Wait()
 
@@ -882,7 +897,6 @@ func runAnimeDLTask(t *animeDLTask) {
 					continue
 				}
 				left++
-				run.finished++
 				t.info.AnimeFailedFiles = append(t.info.AnimeFailedFiles, ep.File)
 				t.info.AnimeFailures = append(t.info.AnimeFailures, AnimeFailure{File: ep.File, Message: reason + "，这一集还没开始下"})
 			}

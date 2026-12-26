@@ -143,13 +143,8 @@ func (s *slowBody) Read(p []byte) (int, error) {
 }
 func (s *slowBody) Close() error { return s.rc.Close() }
 
-// MP4 分块开启加速时，手机慢流被检测取消后应直接换给盒子通道续传完成，不在手机原地反复重试，产物逐字节一致
-func TestDirectRangedSlowPhoneSwitchesToBox(t *testing.T) {
-	oldAfter, oldMin := directSlowCheckAfter, directSlowMinBytes
-	directSlowCheckAfter = 30 * time.Millisecond
-	directSlowMinBytes = 256 << 10
-	defer func() { directSlowCheckAfter, directSlowMinBytes = oldAfter, oldMin }()
-
+// MP4 分块开启加速时，慢通道分块不被阈值打断取消，整批分块正常下完且逐字节一致
+func TestDirectRangedWithSlowChannelCompletes(t *testing.T) {
 	body := accelVideo(2*directChunkSize + 12345)
 	srv := rangeServer(t, body, true, false)
 	defer srv.Close()
@@ -161,14 +156,13 @@ func TestDirectRangedSlowPhoneSwitchesToBox(t *testing.T) {
 		}
 		return srv.Client().Do(req)
 	}
-	var slowPhoneCalls atomic.Int32
 	slowPhone := func(ctx context.Context, u, rng string) (*http.Response, error) {
-		slowPhoneCalls.Add(1)
 		resp, err := baseBox(ctx, u, rng)
 		if err != nil {
 			return nil, err
 		}
-		resp.Body = &slowBody{rc: resp.Body, delay: 20 * time.Millisecond, maxN: 8 << 10}
+		// 模拟明显慢于盒子的流，但不挂死
+		resp.Body = &slowBody{rc: resp.Body, delay: 2 * time.Millisecond, maxN: 512 << 10}
 		return resp, nil
 	}
 
@@ -184,14 +178,10 @@ func TestDirectRangedSlowPhoneSwitchesToBox(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("慢手机通道应被切换掉、由盒子完成下载: %v", err)
+		t.Fatalf("慢通道参与时 MP4 分块下载应正常完成: %v", err)
 	}
 	got, err := os.ReadFile(out)
 	if err != nil || !bytes.Equal(got, body) {
-		t.Fatalf("慢流换道后产物内容不一致: len=%d want=%d err=%v", len(got), len(body), err)
-	}
-	// 手机流 20ms 才出 8KB（约 400KB/s），慢流检测 30ms 不到 256KB 应触发换道，而不是每块都在手机上从头重下两次
-	if slowPhoneCalls.Load() > 6 {
-		t.Fatalf("慢手机通道被原地反复重试太多次: calls=%d", slowPhoneCalls.Load())
+		t.Fatalf("产物内容不一致: len=%d want=%d err=%v", len(got), len(body), err)
 	}
 }

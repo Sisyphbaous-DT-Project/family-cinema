@@ -624,6 +624,9 @@ type DownloadCard struct {
 func downloadingCards(cat string) []DownloadCard {
 	var out []DownloadCard
 	for _, t := range ListTasks() {
+		if t.Kind == "media" {
+			continue // 声音字幕检查只进管理页任务列表，不进片库下载卡片
+		}
 		if t.Status != "running" && t.Status != "processing" {
 			continue
 		}

@@ -342,8 +342,8 @@ func (r *Resolver) probeTarget(ctx context.Context, t hls.Target, isHLS bool) (i
 		if isHLS {
 			ok = hls.IsM3U8(head)
 		} else {
-			ok = strings.Contains(ct, "video") || strings.Contains(ct, "octet-stream") ||
-				(len(head) >= 8 && string(head[4:8]) == "ftyp")
+			ok = len(head) > 0 && (strings.Contains(ct, "video") || strings.Contains(ct, "octet-stream") ||
+				(len(head) >= 8 && string(head[4:8]) == "ftyp"))
 		}
 		if !ok || readErr != nil {
 			return 0, true, fmt.Errorf("%s 返回的不是视频", host)

@@ -519,3 +519,39 @@ func TestProbeRetriesEmptyBodyAndSkips4xx(t *testing.T) {
 		t.Fatalf("404 属于明确拒绝不应重试，实际请求 %d 次", calls404)
 	}
 }
+
+// MP4 探测返回 200 video/mp4 但正文为空时也不能误判成功：应重试，最终为空则报错而不是缓存坏地址
+func TestProbeRetriesEmptyMP4Body(t *testing.T) {
+	s := newSite(t)
+	r, _ := newResolver(s)
+
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "video/mp4")
+		if calls <= 2 {
+			return // 200 + video/mp4 + 0 字节
+		}
+		io.WriteString(w, "....ftypisom-body")
+	}))
+	defer srv.Close()
+	if _, err := r.probeTarget(context.Background(), hls.Target{URL: srv.URL + "/v.mp4"}, false); err != nil {
+		t.Fatalf("MP4 空响应后重试应成功: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("MP4 空响应应重试到第 3 次成功，实际请求 %d 次", calls)
+	}
+
+	alwaysEmpty := 0
+	srvEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		alwaysEmpty++
+		w.Header().Set("Content-Type", "video/mp4")
+	}))
+	defer srvEmpty.Close()
+	if _, err := r.probeTarget(context.Background(), hls.Target{URL: srvEmpty.URL + "/v.mp4"}, false); err == nil {
+		t.Fatal("MP4 持续空 body 应判定失败")
+	}
+	if alwaysEmpty != 3 {
+		t.Fatalf("持续空 body 应在预算内尝试 3 次后失败，实际 %d 次", alwaysEmpty)
+	}
+}
