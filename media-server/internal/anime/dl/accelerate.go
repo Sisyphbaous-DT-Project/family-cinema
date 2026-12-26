@@ -196,6 +196,11 @@ func releaseSlot(a *Acceleration) {
 // runDynamic 按通道配额维护各通道的在飞工人数：手机工人完成一块由手机岗位补人，不再被盒子顶替。
 // 手机失败改为短暂冷却后重新上岗（不整集拉黑），失败块避开刚失败的通道换道重派，最多换道 maxItemRequeues 次。
 func runDynamic(ctx context.Context, a *Acceleration, items []int, base Fetcher, work func(context.Context, int, Fetcher) error) error {
+	return runDynamicWithTail(ctx, a, items, base, work, nil)
+}
+
+// split 只在普通队列和重试队列都空时调用。MP4 可复用已完成的编号接手一段尾部，HLS 不拆分片。
+func runDynamicWithTail(ctx context.Context, a *Acceleration, items []int, base Fetcher, work func(context.Context, int, Fetcher) error, split func(context.Context, int) bool) error {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make(chan dynamicResult, 64)
@@ -271,7 +276,6 @@ func runDynamic(ctx context.Context, a *Acceleration, items []int, base Fetcher,
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer releaseSlot(a)
 			fetch := ch.Fetch
 			if fetch == nil {
 				fetch = base
@@ -281,7 +285,10 @@ func runDynamic(ctx context.Context, a *Acceleration, items []int, base Fetcher,
 					return nil, fmt.Errorf("下载通道不可用")
 				}
 			}
-			results <- dynamicResult{index: idx, ch: ch, err: work(cctx, idx, countedFetch(a, ch, accel, fetch))}
+			err := work(cctx, idx, countedFetch(a, ch, accel, fetch))
+			// 先归还名额再通知调度器，否则最后一次空闲通知可能早于槽位释放。
+			releaseSlot(a)
+			results <- dynamicResult{index: idx, ch: ch, err: err}
 		}()
 		if a != nil && a.OnStats != nil {
 			a.OnStats(active)
@@ -351,6 +358,21 @@ func runDynamic(ctx context.Context, a *Acceleration, items []int, base Fetcher,
 					cancel()
 				} else {
 					pending = append(pending, res.index)
+				}
+			} else if split != nil && active > 0 && next == len(items) && len(pending) == 0 && a.enabled() && cctx.Err() == nil {
+				// 让刚完成工作的通道帮忙。先确认它还在线、有配额且拿到了槽位，再改变区间归属。
+				for _, r := range desiredRoles() {
+					if r.ch.ID != res.ch.ID || inFlight[r.ch.ID] >= r.count || !tryAcquireSlot(a) {
+						continue
+					}
+					if split(cctx, res.index) {
+						delete(avoid, res.index)
+						delete(requeues, res.index)
+						start(r.ch, res.index, true)
+					} else {
+						releaseSlot(a)
+					}
+					break
 				}
 			}
 		case <-cctx.Done():

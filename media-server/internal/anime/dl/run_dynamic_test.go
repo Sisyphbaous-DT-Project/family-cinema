@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -183,5 +185,98 @@ func TestDirectRangedWithSlowChannelCompletes(t *testing.T) {
 	got, err := os.ReadFile(out)
 	if err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("产物内容不一致: len=%d want=%d err=%v", len(got), len(body), err)
+	}
+}
+
+// 两路各拿一块，盒子先完成。手机刻意等到交接发生，再检查双方实际读取和写入的字节。
+func TestDirectTailHandoff(t *testing.T) {
+	const tail = 1536 << 10
+	body := accelVideo(directChunkSize + tail)
+	srv := rangeServer(t, body, true, false)
+	defer srv.Close()
+	fetch := httpFetch(srv)
+	for _, scenario := range []string{"接手后半段", "接手后断流", "区间错位", "原连接先到"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			started, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			var helpers, phoneBytes, total atomic.Int64
+			phone := func(ctx context.Context, u, rng string) (*http.Response, error) {
+				close(started)
+				select {
+				case <-release:
+					return fetch(ctx, u, rng)
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			box := func(ctx context.Context, u, rng string) (*http.Response, error) {
+				if rng == "bytes=0-0" {
+					return fetch(ctx, u, rng)
+				}
+				if strings.HasPrefix(rng, "bytes=0-") {
+					select {
+					case <-started:
+						return fetch(ctx, u, rng)
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				attempt := helpers.Add(1)
+				if scenario == "原连接先到" {
+					resume()
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				resp, err := fetch(ctx, u, rng)
+				if err == nil && scenario == "区间错位" {
+					resp.Header.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", tail/2-1, len(body)))
+				}
+				if err == nil && scenario == "接手后断流" && attempt == 1 {
+					resp.Body = struct {
+						io.Reader
+						io.Closer
+					}{io.LimitReader(resp.Body, 70001), resp.Body}
+				}
+				return resp, err
+			}
+			dir := t.TempDir()
+			slots := make(chan struct{}, 2)
+			opt := Options{URL: srv.URL, WorkDir: dir, Out: dir + "/test.mp4", Kind: "mp4", Fetch: box}
+			opt.Accel = &Acceleration{
+				Enabled: func() bool { return true }, Slots: slots, BoxParallel: 1, PhoneParallel: 1,
+				Channels: func() []Channel {
+					return []Channel{{ID: "box", Fetch: box}, {ID: "phone", Phone: true, Fetch: phone}}
+				},
+				OnStats: func(n int) {
+					if helpers.Load() > 0 && n == 1 {
+						resume()
+					}
+				},
+				OnTraffic: func(tr Traffic) {
+					total.Add(tr.Bytes)
+					if tr.Phone {
+						phoneBytes.Add(tr.Bytes)
+					}
+				},
+			}
+			if err := Episode(ctx, opt); err != nil {
+				t.Fatal(err)
+			}
+			wantPhone, wantRequests := int64(tail), int64(1)
+			switch scenario {
+			case "接手后半段":
+				wantPhone /= 2
+			case "接手后断流":
+				wantPhone, wantRequests = tail/2, 2
+			}
+			if helpers.Load() != wantRequests || phoneBytes.Load() != wantPhone || total.Load() != int64(len(body)) || len(slots) != 0 {
+				t.Fatalf("试取=%d 手机=%d 总读取=%d 剩余占槽=%d", helpers.Load(), phoneBytes.Load(), total.Load(), len(slots))
+			}
+			if got, err := os.ReadFile(opt.Out); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("交接后文件与原视频不一致: %v", err)
+			}
+		})
 	}
 }

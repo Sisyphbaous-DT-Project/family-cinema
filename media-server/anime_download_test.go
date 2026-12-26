@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"media-server/internal/anime/dl"
+)
 
 func TestEpisodeNumber(t *testing.T) {
 	cases := []struct {
@@ -56,6 +61,11 @@ func TestClearFinishedAnimeTasks(t *testing.T) {
 func TestAnimeSpeedStopsWhenOnlyMerging(t *testing.T) {
 	sl := &animeDLSlot{ep: animeDLEpisode{Label: "第01集", File: "第01集.mp4"}, state: "running", frac: 0.4, bytes: 4096}
 	other := &animeDLSlot{ep: animeDLEpisode{Label: "第02集", File: "第02集.mp4"}, state: "merging", frac: 1, bytes: 1024}
+	for _, slot := range []*animeDLSlot{sl, other} {
+		slot.traffic = newAccelTraffic()
+		slot.traffic.lastAt = time.Now().Add(-time.Second)
+		slot.traffic.add(dl.Traffic{Bytes: slot.bytes})
+	}
 	r := &animeDLRun{t: &animeDLTask{eps: make([]animeDLEpisode, 3)}, active: []*animeDLSlot{sl, other}}
 	var info TorrentTask
 	r.sync(&info)
@@ -67,7 +77,8 @@ func TestAnimeSpeedStopsWhenOnlyMerging(t *testing.T) {
 	if info.SpeedKBs != 0 {
 		t.Fatalf("全部在拼接时速度应归零: %v", info.SpeedKBs)
 	}
-	if r.lastBytes != 5120 || r.lastAt.IsZero() {
-		t.Fatalf("拼接期间应重算测速基线: bytes=%d at=%v", r.lastBytes, r.lastAt)
+	if info.BytesDone != 5120 || sl.traffic.lastAll != sl.bytes || other.traffic.lastAll != other.bytes ||
+		sl.traffic.lastAt.IsZero() || other.traffic.lastAt.IsZero() {
+		t.Fatalf("拼接期间应保留进度并重算各集测速基线: bytes=%d", info.BytesDone)
 	}
 }

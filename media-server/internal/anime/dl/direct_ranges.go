@@ -9,11 +9,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
-
-const directChunkSize = 8 << 20
 
 // directRanged 把完整视频切成若干 8MiB 小块。没开加速时只有盒子一个工人；
 // 打开加速后，同一集的未完成小块会动态分给盒子和在线手机，不需要停掉原任务。
@@ -59,106 +58,108 @@ func directRanged(ctx context.Context, opt Options, u string) (func() error, err
 		return nil, err
 	}
 
-	type chunk struct {
-		start, end int64
-		done       atomic.Int64
+	chunks := make([]directChunk, (total-have-1)/directChunkSize+1)
+	items := make([]int, len(chunks))
+	for i := range chunks {
+		start := have + int64(i)*directChunkSize
+		chunks[i] = directChunk{start: start, next: start, end: start + min(directChunkSize, total-start)}
+		items[i] = i
 	}
-	chunks := []*chunk{{start: 0, end: min(have, total) - 1}}
-	chunks[0].done.Store(have)
-	for start := have; start < total; {
-		end := min(start+directChunkSize, total) - 1
-		chunks = append(chunks, &chunk{start: start, end: end})
-		start = end + 1
-	}
-	items := make([]int, 0, len(chunks))
 	var bytesDone atomic.Int64
-	for i, c := range chunks {
-		if c.done.Load() < c.end-c.start+1 {
-			items = append(items, i)
-		}
-		bytesDone.Add(c.done.Load())
-	}
+	bytesDone.Store(have)
+	var reportMu sync.Mutex
 	report := func() {
+		reportMu.Lock()
+		defer reportMu.Unlock()
 		n := bytesDone.Load()
 		opt.OnProgress(Progress{Done: int(n >> 20), Total: int(total >> 20), Bytes: n})
 	}
 	report()
 
+	readRange := func(ctx context.Context, c *directChunk, fetch Fetcher) error {
+		start, end := c.bounds()
+		if start >= end {
+			return nil
+		}
+		if c.take != nil {
+			ctx = c.take.ctx
+		}
+		actx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		idle := time.AfterFunc(time.Minute, cancel)
+		defer idle.Stop()
+		resp, err := fetch(actx, u, fmt.Sprintf("bytes=%d-%d", start, end-1))
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if etag != "" && resp.Header.Get("ETag") != etag {
+			return errors.New("分段文件的版本变了，为避免拼错，请重新下载这一集")
+		}
+		// 以发出请求时的范围校验响应，写盘时再按最新的交接边界截断。
+		wantRange := fmt.Sprintf("bytes %d-%d/%d", start, end-1, total)
+		if resp.StatusCode != http.StatusPartialContent || resp.ContentLength != end-start ||
+			!strings.EqualFold(resp.Header.Get("Content-Range"), wantRange) {
+			return fmt.Errorf("分段响应不对（HTTP %d）", resp.StatusCode)
+		}
+
+		lastReport := time.Now()
+		buf := make([]byte, 256<<10)
+		for {
+			pos, limit := c.bounds()
+			n, readErr := resp.Body.Read(buf[:min(int64(len(buf)), limit-pos)])
+			if n > 0 {
+				if c.take != nil && !c.settleTail(true) {
+					return nil
+				}
+				idle.Reset(time.Minute)
+				wn, complete, writeErr := c.write(f, buf[:n])
+				bytesDone.Add(int64(wn))
+				if writeErr != nil || complete {
+					return writeErr
+				}
+				if time.Since(lastReport) > 500*time.Millisecond {
+					lastReport = time.Now()
+					report()
+				}
+			}
+			if readErr == io.EOF {
+				return errors.New("分段下载不完整")
+			}
+			if readErr != nil {
+				return readErr
+			}
+		}
+	}
+
 	downloadChunk := func(cctx context.Context, index int, fetch Fetcher) error {
-		c := chunks[index]
-		want := c.end - c.start + 1
-		var lastErr error
+		c := &chunks[index]
+		c.mu.Lock()
+		c.since = time.Now()
+		c.start = c.next
+		c.mu.Unlock()
+		if c.take != nil {
+			defer c.take.cancel()
+		}
 		for attempt := 0; ; attempt++ {
 			if err := cctx.Err(); err != nil {
 				return err
 			}
-			done := c.done.Load()
-			if done >= want {
+			err := readRange(cctx, c, fetch)
+			if c.take != nil {
+				// 尚未取得首批数据，原通道仍负责整段。接手后遇到断流才按正常流程续传。
+				c.settleTail(false)
 				return nil
 			}
-			rng := fmt.Sprintf("bytes=%d-%d", c.start+done, c.end)
-			actx, cancelAttempt := context.WithCancel(cctx)
-			resp, err := fetch(actx, u, rng)
-			if err == nil && etag != "" && resp.Header.Get("ETag") != etag {
-				resp.Body.Close()
-				err = errors.New("分段文件的版本变了，为避免拼错，请重新下载这一集")
-				resp = nil
-			}
-			if err == nil && (resp.StatusCode != http.StatusPartialContent || resp.ContentLength != want-done) {
-				resp.Body.Close()
-				err = fmt.Errorf("分段响应不对（HTTP %d）", resp.StatusCode)
-				resp = nil
-			}
-			if err == nil {
-				written := done
-				lastReport := time.Now()
-				idle := time.AfterFunc(time.Minute, cancelAttempt)
-				buf := make([]byte, 256<<10)
-				for written < want {
-					n, readErr := resp.Body.Read(buf)
-					if n > 0 {
-						idle.Reset(time.Minute)
-						wn, writeErr := f.WriteAt(buf[:n], c.start+written)
-						written += int64(wn)
-						c.done.Store(written)
-						bytesDone.Add(int64(wn))
-						if writeErr != nil {
-							err = writeErr
-							break
-						}
-						if wn != n {
-							err = io.ErrShortWrite
-							break
-						}
-						if time.Since(lastReport) > 500*time.Millisecond {
-							lastReport = time.Now()
-							report()
-						}
-					}
-					if readErr != nil {
-						if readErr != io.EOF {
-							err = readErr
-						}
-						break
-					}
-				}
-				resp.Body.Close()
-				idle.Stop()
-				if err == nil && written != want {
-					err = errors.New("分段下载不完整")
-				}
-			}
-			cancelAttempt()
 			report()
 			if err == nil {
 				return nil
 			}
-			lastErr = err
 			if cctx.Err() != nil {
 				return cctx.Err()
 			}
 			if attempt >= len(retryDelays) {
-				return fmt.Errorf("第 %d 块下载失败：%w", index+1, lastErr)
+				return fmt.Errorf("第 %d 块下载失败：%w", index+1, err)
 			}
 			select {
 			case <-time.After(retryDelays[attempt]):
@@ -167,8 +168,19 @@ func directRanged(ctx context.Context, opt Options, u string) (func() error, err
 			}
 		}
 	}
-	if err := runDynamic(ctx, opt.Accel, items, opt.Fetch, downloadChunk); err != nil {
-		return nil, err
+	split := func(ctx context.Context, free int) bool { return splitDirectTail(ctx, chunks, free) }
+	if err := runDynamicWithTail(ctx, opt.Accel, items, opt.Fetch, downloadChunk, split); err != nil {
+		// 预分配的空洞不能被下次续传当成已完成的数据。退出前所有写入者均已回收。
+		prefix := total
+		for i := range chunks {
+			if c := &chunks[i]; c.next < c.end {
+				prefix = min(prefix, c.next)
+			}
+		}
+		return nil, errors.Join(err, f.Truncate(prefix))
+	}
+	if bytesDone.Load() != total {
+		return nil, errors.New("分段下载不完整")
 	}
 	report()
 	if err := f.Sync(); err != nil {

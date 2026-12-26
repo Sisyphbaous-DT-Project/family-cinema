@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	animeapi "media-server/internal/anime/api"
 	"media-server/internal/anime/rules"
@@ -25,7 +24,7 @@ func TestAnimeDLProgressUsesUniqueFilesAfterRetry(t *testing.T) {
 	defer task.cancel()
 	task.queued = false
 	task.info.Files = []string{"第01集.mp4"}
-	run := &animeDLRun{t: task, lastAt: time.Now(), active: []*animeDLSlot{
+	run := &animeDLRun{t: task, active: []*animeDLSlot{
 		{ep: task.eps[1], frac: 0.5, state: "running"},
 	}}
 	run.set(func() {})

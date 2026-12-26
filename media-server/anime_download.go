@@ -52,7 +52,8 @@ type animeDLTask struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	queued  bool
-	closing bool // 已经收尾，不再接收追加的重试集（受 animeDL.mu 保护）
+	closing bool        // 已经收尾，不再接收追加的重试集（受 animeDL.mu 保护）
+	run     *animeDLRun // 仅运行期间供查询实时速度，受 animeDL.mu 保护
 	// 已经点了重试、还没轮到开始的集（受 animeDL.mu 保护）：防止连点两次把同一集排两遍
 	retrying   map[string]bool
 	accel      atomic.Bool   // 下载中也可切换；每集下一拍读取
@@ -429,8 +430,17 @@ func animeTaskList() []TorrentTask {
 	animeDL.mu.Lock()
 	defer animeDL.mu.Unlock()
 	out := make([]TorrentTask, 0, len(animeDL.tasks))
+	now := time.Now()
 	for _, t := range animeDL.tasks {
-		out = append(out, t.info)
+		info := t.info
+		if t.run != nil {
+			t.run.syncRates(&info, now)
+			// 解锁后响应还在序列化，下载与重试会复用这些切片。
+			info.AnimeActive = slices.Clone(info.AnimeActive)
+			info.AnimeFailedFiles = slices.Clone(info.AnimeFailedFiles)
+			info.AnimeFailures = slices.Clone(info.AnimeFailures)
+		}
+		out = append(out, info)
 	}
 	return out
 }
@@ -548,8 +558,6 @@ type animeDLRun struct {
 	t         *animeDLTask
 	bytesBase int64 // 已下好的集的总大小
 	active    []*animeDLSlot
-	lastBytes int64
-	lastAt    time.Time
 }
 
 // sync 把各工位的状态汇总进任务表那份（调用方持有 animeDL.mu）
@@ -564,11 +572,7 @@ func (r *animeDLRun) sync(x *TorrentTask) {
 	sum, bytes := float64(len(x.Files)+len(x.AnimeFailedFiles)), r.bytesBase
 	x.AnimeActive = x.AnimeActive[:0]
 	var parts []string
-	phone, downloading := false, false
-	now := time.Now()
-	accelSpeed, phoneSpeed := 0.0, 0.0
-	connections := 0
-	activePhones := map[string]bool{}
+	phone := false
 	for _, a := range r.active {
 		sum += a.frac * 0.98
 		bytes += a.bytes
@@ -592,24 +596,8 @@ func (r *animeDLRun) sync(x *TorrentTask) {
 		default:
 			parts = append(parts, fmt.Sprintf("正在下载%s · %d%%", a.ep.Label, int(a.frac*100)))
 		}
-		if a.state == "running" {
-			downloading = true
-		}
-		if a.traffic != nil {
-			as, ps, _, conn := a.traffic.rates(now, a.state == "running")
-			accelSpeed += as
-			phoneSpeed += ps
-			connections += conn
-			for id := range a.traffic.recentPhones(now) {
-				activePhones[id] = true
-			}
-		}
 	}
-	x.AccelSpeedKBs, x.PhoneSpeedKBs = accelSpeed, phoneSpeed
-	x.AccelPhones, x.AccelConnections = len(activePhones), connections
-	if !x.AccelEnabled {
-		x.AccelSpeedKBs, x.PhoneSpeedKBs, x.AccelPhones = 0, 0, 0
-	}
+	r.syncRates(x, time.Now())
 	x.Progress = sum / float64(total) * 100
 	x.BytesDone = bytes
 	if len(parts) > 0 {
@@ -617,16 +605,6 @@ func (r *animeDLRun) sync(x *TorrentTask) {
 		if phone {
 			x.Stage += "，请打开手机上的 App"
 		}
-	}
-	if !downloading {
-		// 找地址、等拼接、拼接都不消耗下载带宽；重算基线，别让最后一次速度一直挂着。
-		x.SpeedKBs = 0
-		r.lastBytes, r.lastAt = bytes, now
-	} else if el := now.Sub(r.lastAt); el >= time.Second {
-		if bytes >= r.lastBytes {
-			x.SpeedKBs = float64(bytes-r.lastBytes) / 1024 / el.Seconds()
-		}
-		r.lastBytes, r.lastAt = bytes, now
 	}
 }
 
@@ -649,7 +627,8 @@ func runAnimeDLTask(t *animeDLTask) {
 	workRoot := filepath.Join(cfg.CacheDir, "anime-dl", t.info.ID)
 	defer os.RemoveAll(workRoot)
 	rule := t.ruleObj
-	run := &animeDLRun{t: t, lastAt: time.Now()}
+	run := &animeDLRun{t: t}
+	t.update(func(*TorrentTask) { t.run = run })
 
 	var (
 		mu      sync.Mutex // 管 next / fails / okN / stop / stopMsg
@@ -784,7 +763,10 @@ func runAnimeDLTask(t *animeDLTask) {
 				}
 				continue
 			}
-			run.set(func() { sl.state = "running" })
+			run.set(func() {
+				sl.traffic = newAccelTraffic()
+				sl.state = "running"
+			})
 			work := filepath.Join(workRoot, strconv.Itoa(i))
 			out := filepath.Join(work, "out.mp4")
 			accel := newEpisodeAcceleration(t, sl, target)
@@ -907,7 +889,9 @@ func runAnimeDLTask(t *animeDLTask) {
 	}
 
 	t.update(func(x *TorrentTask) {
+		t.run = nil
 		x.SpeedKBs, x.FinishedAt, x.AnimeActive = 0, time.Now().Unix(), nil
+		x.AccelSpeedKBs, x.PhoneSpeedKBs, x.AccelPhones, x.AccelConnections = 0, 0, 0, 0
 		switch {
 		case t.ctx.Err() != nil:
 			x.Status, x.Stage = "stopped", ""

@@ -655,6 +655,8 @@ func direct(ctx context.Context, opt Options, u string) (func() error, error) {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			idle.Reset(time.Minute)
+			// 不支持分段时不经过 runDynamic，也要按实际接收量统计普通下载速度。
+			opt.Accel.traffic(Channel{ID: "box"}, false, int64(n))
 			if _, err := f.Write(buf[:n]); err != nil {
 				f.Close()
 				return nil, err

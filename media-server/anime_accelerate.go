@@ -20,9 +20,11 @@ type accelTraffic struct {
 	accel         int64
 	phone         int64
 	lastAt        time.Time
+	lastRead      time.Time
 	lastAll       int64
 	lastAcc       int64
 	lastPh        int64
+	lastRate      float64
 	lastAccelRate float64
 	lastPhoneRate float64
 	phoneAt       map[string]time.Time
@@ -35,60 +37,70 @@ func newAccelTraffic() *accelTraffic {
 
 func (s *accelTraffic) add(tr dl.Traffic) {
 	s.mu.Lock()
+	s.lastRead = time.Now()
 	s.total += tr.Bytes
 	if tr.Accel {
 		s.accel += tr.Bytes
 	}
 	if tr.Phone {
 		s.phone += tr.Bytes
-		s.phoneAt[tr.Channel] = time.Now()
+		s.phoneAt[tr.Channel] = s.lastRead
 	}
 	s.mu.Unlock()
 }
 
-func (s *accelTraffic) rates(now time.Time, active bool) (accel, phone float64, phones, connections int) {
-	connections = int(s.conn.Load())
+// 三种速度共用采样窗口。分片没收齐也能测速，连续轮询不足一秒时沿用上次结果。
+func (s *accelTraffic) rates(now time.Time, active bool, phones map[string]bool) (total, accel, phone float64, connections int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !active {
+	// 停留在别的页面时可能很久没人轮询，回来后不能拿停传前的零星字节算速度。
+	if !active || now.Sub(s.lastRead) >= time.Second {
+		s.lastRate, s.lastAccelRate, s.lastPhoneRate = 0, 0, 0
 		s.lastAll, s.lastAcc, s.lastPh, s.lastAt = s.total, s.accel, s.phone, now
-		s.lastAccelRate, s.lastPhoneRate = 0, 0
+	} else if el := now.Sub(s.lastAt); el >= time.Second {
+		divisor := 1024 * el.Seconds()
+		s.lastRate = float64(s.total-s.lastAll) / divisor
+		s.lastAccelRate = float64(s.accel-s.lastAcc) / divisor
+		s.lastPhoneRate = float64(s.phone-s.lastPh) / divisor
+		s.lastAll, s.lastAcc, s.lastPh, s.lastAt = s.total, s.accel, s.phone, now
+	}
+	if !active {
 		return 0, 0, 0, 0
 	}
-	accel, phone = s.lastAccelRate, s.lastPhoneRate
-	if el := now.Sub(s.lastAt); el >= time.Second {
-		if s.total >= s.lastAll && s.accel >= s.lastAcc && s.phone >= s.lastPh {
-			accel = float64(s.accel-s.lastAcc) / 1024 / el.Seconds()
-			phone = float64(s.phone-s.lastPh) / 1024 / el.Seconds()
-		}
-		s.lastAll, s.lastAcc, s.lastPh, s.lastAt = s.total, s.accel, s.phone, now
-		s.lastAccelRate, s.lastPhoneRate = accel, phone
-	}
-	for _, at := range s.phoneAt {
-		if now.Sub(at) <= 3*time.Second {
-			phones++
-		}
-	}
-	return
-}
-
-func (s *accelTraffic) recentPhones(now time.Time) map[string]bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string]bool{}
 	for id, at := range s.phoneAt {
 		if now.Sub(at) <= 3*time.Second {
-			out[id] = true
+			phones[id] = true
 		}
 	}
-	return out
+	return s.lastRate, s.lastAccelRate, s.lastPhoneRate, int(s.conn.Load())
+}
+
+// 任务页轮询也调用这里。没有新分段、网络停住或只剩拼接时，旧速度不应一直挂着。
+func (r *animeDLRun) syncRates(x *TorrentTask, now time.Time) {
+	x.SpeedKBs, x.AccelSpeedKBs, x.PhoneSpeedKBs = 0, 0, 0
+	x.AccelPhones, x.AccelConnections = 0, 0
+	phones := map[string]bool{}
+	for _, sl := range r.active {
+		if sl.traffic == nil {
+			continue
+		}
+		speed, accel, phone, conn := sl.traffic.rates(now, sl.state == "running", phones)
+		x.SpeedKBs += speed
+		x.AccelConnections += conn
+		if x.AccelEnabled {
+			x.AccelSpeedKBs += accel
+			x.PhoneSpeedKBs += phone
+		}
+	}
+	if x.AccelEnabled {
+		x.AccelPhones = len(phones)
+	}
 }
 
 // newEpisodeAcceleration 把一集接到任务级开关与全部在线手机上。
 // 所有节点都只连接家里的 WiFi；没有蜂窝网络或系统代理切换。
 func newEpisodeAcceleration(t *animeDLTask, sl *animeDLSlot, target hls.Target) *dl.Acceleration {
-	stats := newAccelTraffic()
-	sl.traffic = stats
+	stats := sl.traffic
 	base := target
 	return &dl.Acceleration{
 		Enabled: t.accel.Load,
