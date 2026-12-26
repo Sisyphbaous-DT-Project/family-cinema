@@ -63,12 +63,12 @@ export function createFrameGPU(canvas: HTMLCanvasElement, { width, height }: Siz
       gl.viewport(0, 0, out?.w ?? width, out?.h ?? height)
     }
     setTarget()
-    const program = (fragment: string, vs = vertex) => {
+    const program = (fragment: string) => {
       const p = gl.createProgram()
       if (!p) throw new Error('无法创建插帧程序')
       programs.push(p)
-      for (const source of [vs, fragment]) {
-        const shader = gl.createShader(source === vs ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER)
+      for (const source of [vertex, fragment]) {
+        const shader = gl.createShader(source === vertex ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER)
         if (!shader) throw new Error('无法创建着色器')
         gl.shaderSource(shader, source)
         gl.compileShader(shader)
@@ -85,7 +85,7 @@ export function createFrameGPU(canvas: HTMLCanvasElement, { width, height }: Siz
       gl.useProgram(p)
       const loc = (s: string) => gl.getUniformLocation(p, s)
       const names = ['earlier', 'later', 'parent', 'forwardField', 'reverseField', 'vectors', 'camera', 'region',
-        'previous', 'debtA', 'debtB', 'projection', 'backgroundA', 'backgroundB', 'ink']
+        'previous', 'debtA', 'debtB', 'ink', 'stableFlow', 'activeMap', 'agreementField']
       names.forEach((name, i) => gl.uniform1i(loc(name), i))
       gl.uniform2f(loc('unit'), 1 / analysis.width, 1 / analysis.height)
       return { p, loc, phase: loc('phase'), stride: loc('stride'), lod: loc('lod'), coarse: loc('coarse') }

@@ -1,4 +1,4 @@
-import { fragment, header, motion } from './frameShaders'
+import { fragment, motion } from './frameShaders'
 
 // 当前换画和此前两个周期。只存分析像素的轨迹，不保留九张高清原画。
 export const HISTORY = 9
@@ -131,7 +131,7 @@ float compareAt(vec2 v) {
   return sum * 0.2;
 }
 void main() {
-  color = vec4(packStep(vec2(0)),0,0);
+  color = vec4(packStep(vec2(0)),128.0/255.0,0);
   vec4 flow = textureLod(forwardField,uv,0.0);
   if (invalid(flow)) return;
   vec2 v = unpackStep(flow.xy), pan = unpackStep(flow.zw);
@@ -160,96 +160,133 @@ void main() {
       jump = jump && other > error + 0.025 && length(v-d) < 1.1 + length(pan);
     }
   }
-  float rate = old.b*32.0;
+  // B 的正负区分屏幕和镜头坐标，A 单独保留有效覆盖率，供双线性采样累加。
+  float speed = old.b*255.0-128.0;
+  bool relative = speed < 0.0;
+  float rate = abs(speed)*0.125;
   float releaseFactor = 1.0;
   if (jump) {
     float q = round(seed.b*3.0);
     if (dot(carry,d) < 0.0) carry = vec2(0);
+    relative = seed.a < 0.875;
     rate = length(d) / q;
     carry += d;
   } else {
     if (length(carry) < 0.3 || rate < 0.1) return;
     // 突然恢复逐帧时分次追平。无运动时按已确认的速度释放，放完即止。
-    vec2 motion = old.a < 0.875 ? v-pan : v;
+    vec2 motion = relative ? v-pan : v;
     if (length(motion) > 0.85) releaseFactor = 1.0/3.0;
   }
   float remaining = min(length(carry)-rate*releaseFactor,rate*2.0);
   if (remaining < 0.2) return;
-  color = vec4(packStep(normalize(carry)*remaining),rate/32.0,jump ? seed.a : old.a);
+  color = vec4(packStep(normalize(carry)*remaining),(128.0 + (relative ? -8.0 : 8.0)*rate)/255.0,1);
 }`
 
-// 沿同色轮廓向内找可靠样本。用整段位移回到前一张原画重验目标颜色。
-// 只有中间路径也属于同一色块时才可以连接，避免越过细线或把运动带到背景。
-export const refineBoundary = fragment + packing + `
-uniform sampler2D parent, forwardField;
+// 稀疏投票只提供位移证据。两次一维高斯加权，把同一轮廓附近的证据汇成连续逆映射。
+// 无支持处逐渐回到原位，避免一个孤立样本拖走整片画面。只滤位移，不模糊原画。
+export const smoothCadence = fragment + packing + `
+uniform sampler2D parent, forwardField, activeMap, previous;
+uniform float stride;
 void main() {
-  color = textureLod(parent,uv,0.0);
-  if (color.a > 0.5) return;
-  vec4 flow = textureLod(forwardField,uv,0.0);
-  if (invalid(flow)) return;
-  vec2 pan = unpackStep(flow.zw);
-  vec3 b = textureLod(later,uv,0.0).rgb;
-  float fixedCost = distanceRGB(b - textureLod(earlier,uv-pan*unit,0.0).rgb);
-  float raw = distanceRGB(b - textureLod(earlier,uv,0.0).rgb);
-  if (max(raw,fixedCost) < 0.035) return;
-  for (int i=0; i<12; ++i) {
-    vec2 dir = i%4==0 ? vec2(1,0) : i%4==1 ? vec2(-1,0) : i%4==2 ? vec2(0,1) : vec2(0,-1);
-    vec2 offset = dir*unit*(i < 4 ? 4.0 : i < 8 ? 10.0 : 18.0);
-    vec4 neighbor = textureLod(parent,uv+offset,0.0);
-    if (neighbor.a < 0.68) continue;
-    vec2 r = unpackStep(neighbor.xy);
-    if (length(r) < 0.5 || abs(dot(normalize(r),dir)) < 0.4) continue;
-    vec2 d = r + normalize(r)*neighbor.b*32.0;
-    if (distanceRGB(b-textureLod(later,uv+offset,0.0).rgb) > 0.035 ||
-        distanceRGB(b-textureLod(later,uv+offset*0.5,0.0).rgb) > 0.035) continue;
-    vec2 a = uv-d*unit;
-    float err = distanceRGB(b - textureLod(earlier,a,0.0).rgb);
-    float errPan = distanceRGB(b - textureLod(earlier,a-pan*unit,0.0).rgb);
-    // 外轮廓处半个网格的误差就会采到背景，允许沿已验证的内侧再检查一格。
-    vec2 inner = a + dir*unit*2.5;
-    err = min(err,distanceRGB(b - textureLod(earlier,inner,0.0).rgb));
-    errPan = min(errPan,distanceRGB(b - textureLod(earlier,inner-pan*unit,0.0).rgb));
-    if (min(err,errPan)+0.03 < min(raw,fixedCost) && min(err,errPan)<0.035) {
-      color = neighbor;
-      return;
+  bool horizontal = stride > 0.0;
+  vec2 axis = (horizontal ? vec2(1,0) : vec2(0,1)) / vec2(textureSize(parent,0));
+  vec3 shift = vec3(0);
+  float support = 0.0, norm = 0.0;
+  for (int i=-8; i<=8; ++i) {
+    float x = float(i)*2.0 - sign(float(i))*0.5;
+    float w = exp(-x*x/72.0) * (i == 0 ? 0.5 : 1.0);
+    vec2 p = uv + axis*x;
+    vec4 state = textureLod(parent,p,0.0);
+    vec2 d = unpackStep(state.xy);
+    float speed = (state.b*255.0-128.0)*0.25;
+    if (horizontal) {
+      vec4 flow = textureLod(forwardField,p,0.0);
+      vec2 v = unpackStep(flow.xy)-unpackStep(flow.zw);
+      speed = state.a*dot(v,d)/max(0.2,length(d));
     }
+    shift += vec3(d,speed)*w;
+    support += state.a*w;
+    norm += w;
   }
+  shift /= norm;
+  support /= norm;
+  if (!horizontal) {
+    shift /= max(support,0.125);
+    // 纵向合并后，A 改存近三格的活动范围，覆盖一拍三的两次持画。
+    support = textureLod(previous,uv,0.0).a-0.31;
+    for (int j=-1; j<=1; j++) for (int i=-1; i<=1; i++)
+      support = max(support,textureLod(activeMap,uv+2.0*vec2(i,j)*unit,0.0).a);
+  }
+  color = vec4(packStep(shift.xy),packStep(shift.zz).x,support);
 }`
 
-// 低分辨率背景只保存有实际来源的平坦区域。新画面遮住背景后最多借用两格。
-export const rememberBackground = fragment + packing + `
-uniform sampler2D parent, forwardField, previous;
-void main() {
-  color = vec4(0);
-  vec4 state = textureLod(parent,uv,0.0);
-  if (state.a < 0.5) return;
-  vec4 flow = textureLod(forwardField,uv,0.0);
-  vec2 p = uv - unpackStep(flow.zw)*unit;
-  if (any(lessThan(min(p,1.0-p),vec2(0)))) return;
-  vec4 bg = textureLod(previous,p,0.0);
-  vec3 a = textureLod(earlier,p,0.0).rgb;
-  vec3 b = textureLod(later,uv,0.0).rgb;
-  if (bg.a > 0.7 && distanceRGB(a-b)<0.04) { color = vec4(bg.rgb/bg.a,1)*0.65; return; }
-  if (distanceRGB(a-b) < 0.04) return;
-  vec2 k = unit * 1.5;
-  vec3 x = textureLod(earlier,p+k,0.0).rgb, y = textureLod(earlier,p-k,0.0).rgb;
-  float edge = max(distanceRGB(x-a),distanceRGB(y-a));
-  if (edge < 0.14 && distanceRGB(a-(x+y)*0.5) < 0.04) color = vec4(a,1);
-}`
-
-// 固定笔画可细到一个输出像素。每个 RGBA8 装 4×4 个两位计数，覆盖换画和两次持画。
+// 固定笔画可细到一个输出像素。每个 RGBA8 装 4×4 个两位计数，3 表示确认。
 // 只在运动区域检查原图。保持屏幕坐标不变，不能随背景的运动场传递。
 export const rememberInk = fragment + packing + `
-uniform sampler2D parent, forwardField, previous;
+uniform sampler2D parent, forwardField, previous, camera, debtA;
+// 在四角和两轴上找同向运动，至少三个独立位置支持才采用。越界或无效样本不能投票。
+bool followsLayer(vec2 direction) {
+  const vec2 offsets[8] = vec2[8](
+    vec2(-48,-32), vec2(-48,32), vec2(48,-32), vec2(48,32),
+    vec2(-64,0), vec2(64,0), vec2(0,-40), vec2(0,40));
+  int votes = 0;
+  for (int i=0; i<8; ++i) {
+    vec2 q = uv + offsets[i]*unit;
+    if (any(lessThan(min(q,1.0-q),vec2(0)))) continue;
+    vec4 flow = textureLod(forwardField,q,0.0);
+    vec2 w = unpackStep(flow.xy);
+    if (invalid(flow) || dot(w,direction)<=0.90*length(direction)*max(1.5,length(w))) continue;
+    if (++votes>=3) return true;
+  }
+  return false;
+}
+// 同色的指缝也可能看似静止。沿同一方向复核笔画宽度和延续性，不能只看一个点。
+bool contrast(vec2 p, vec2 w, vec3 a, vec3 b) {
+  vec3 l = textureLod(earlier,p-w,0.0).rgb-a, r = textureLod(earlier,p+w,0.0).rgb-a;
+  vec3 x = textureLod(later,p-w,0.0).rgb-b, y = textureLod(later,p+w,0.0).rgb-b;
+  return min(dot(l,r),dot(x,y)) > 0.01 &&
+    min(min(distanceRGB(l),distanceRGB(r)),min(distanceRGB(x),distanceRGB(y))) > 0.085;
+}
+bool matches(vec2 p, vec3 a, vec3 b) {
+  return distanceRGB(textureLod(earlier,p,0.0).rgb-a) + distanceRGB(textureLod(later,p,0.0).rgb-b) < 0.05;
+}
+bool stroke(vec2 p, vec2 axis, vec2 pixel, vec3 a, vec3 b) {
+  vec2 w = axis*pixel*3.0, h = axis.yx*pixel;
+  if (!contrast(p,w,a,b)) return false;
+  for (int i=-1; i<=1; i+=2) {
+    vec2 t = h*float(i);
+    if (matches(p+t,a,b) && matches(p+t*3.0,a,b) &&
+        matches(p+t*6.0,a,b) && contrast(p+t*6.0,w,a,b)) return true;
+  }
+  return false;
+}
 void main() {
   ivec2 cell = ivec2(gl_FragCoord.xy);
   ivec2 size = textureSize(later,0);
   vec4 f = textureLod(forwardField,uv,0.0);
   if (invalid(f)) { color = vec4(0); return; }
-  vec2 move = unpackStep(f.xy);
-  bool changed = length(move) > 0.85 && textureLod(parent,uv,0.0).a > 0.25;
+  vec4 field = textureLod(parent,uv,0.0);
+  vec2 shift = unpackStep(field.xy);
+  vec2 pan = unpackStep(f.zw);
+  vec4 scene = texelFetch(camera,ivec2(1,0),0);
+  bool trusted = scene.b > 0.5 && length(pan) > 0.5;
+  vec2 move = trusted ? pan : pan + unpackStep(field.zz).x*shift/max(0.25,length(shift));
+  // 大字会盖住周围的运动证据。即使镜头估计没有全局共识，也可能适用于局部滚动层。
+  if (!trusted && length(shift)>0.10 && (scene.a < 0.56 || length(pan)>0.5)) {
+    vec2 direction = length(pan)>0.5 ? pan : move;
+    if (length(direction)>0.75 && followsLayer(direction)) {
+      move = direction;
+      trusted = true;
+    }
+  }
+  bool changed = length(move) > 0.75 && length(shift) > 0.10;
   uvec4 old = uvec4(round(texelFetch(previous,cell,0)*255.0));
-  if (!changed && all(equal(old,uvec4(0)))) { color = vec4(0); return; }
+  // 持画不算新证据。上一端仍有位移时，最后一次追平也需留住固定笔画。
+  if (!changed && (all(equal(old,uvec4(0))) ||
+      (length(shift)<0.1 && length(unpackStep(textureLod(debtA,uv,0.0).xy))<0.1))) {
+    color = vec4(0);
+    return;
+  }
   uvec4 bits = uvec4(0);
   for (int y=0; y<4; ++y) for (int x=0; x<4; ++x) {
     ivec2 at = cell*4+ivec2(x,y);
@@ -258,101 +295,74 @@ void main() {
     vec3 a = texelFetch(earlier,at,0).rgb;
     vec3 b = texelFetch(later,at,0).rgb;
     if (distanceRGB(a-b)>0.045) continue;
-    if (age>0u) age--;
     if (changed) {
       vec2 p = (vec2(at)+0.5)/vec2(size);
       vec2 stepUV = move*unit;
       if (any(lessThan(min(p,1.0-p),abs(stepUV)))) continue;
       float before = distanceRGB(textureLod(earlier,p-stepUV,0.0).rgb-b);
       float after = distanceRGB(textureLod(later,p+stepUV,0.0).rgb-a);
-      if (min(before,after)>0.085 || max(before,after)>0.29) age=3u;
+      if (min(before,after)<=0.085 && max(before,after)<=0.29) {
+        // 位移恰巧跨到下一根同色笔画时，再检查半程。
+        if (!trusted) continue;
+        float left = distanceRGB(textureLod(earlier,p-stepUV*0.5,0.0).rgb-b);
+        float right = distanceRGB(textureLod(later,p+stepUV*0.5,0.0).rgb-a);
+        if (max(left,right)<0.2) continue;
+      }
+      // 平移可信时直接按屏幕坐标保护。运动较难判断时，短笔、斜笔用连续三次
+      // 换画的证据确认，避免把手指间偶然露出的同色背景也钉死。
+      vec2 pixel = 1.0 / vec2(size);
+      if (trusted || age>=2u || stroke(p,vec2(1,0),pixel,a,b) || stroke(p,vec2(0,1),pixel,a,b)) age=3u;
+      else age++;
     }
     bits[y] |= age << (2*x);
   }
   color = vec4(bits)/255.0;
 }`
 
-// 同一次投影左右分别标记目标与来源。只改变局部运动的位置，相机和时间轴照旧。
-export const projectVertex = header + packing + `
-uniform sampler2D vectors, camera, region, debtA, debtB;
-uniform vec2 unit;
-uniform float phase, strength;
-out vec4 info;
-void main() {
-  gl_Position = vec4(2,2,0,1);
-  gl_PointSize = 1.0;
-  info = vec4(0);
-  ivec2 dims = textureSize(vectors,0);
-  int id = gl_VertexID / 2;
-  ivec2 at = ivec2(id % dims.x,id / dims.x);
-  vec2 q = (vec2(at)+0.5) / vec2(dims);
-  vec4 scene = texelFetch(camera,ivec2(1,0),0);
-  vec4 total = textureLod(region,vec2(0.5),15.0);
-  if (scene.a > 0.95 || (scene.b < 0.5 && ((scene.r < 0.38 && total.a > 0.14 && scene.g > 0.15) || total.a > 0.42))) return;
-  vec4 f = scene.b > 0.9 ? texelFetch(camera,ivec2(0),0) : texelFetch(vectors,at,0);
-  vec2 v = phase <= 0.0 || phase >= 1.0 ? vec2(0) : ((f.xy*255.0-128.0)+f.zw)*2.0*unit;
-  vec4 a = textureLod(debtA,q-0.5*v,0.0), b = textureLod(debtB,q+0.5*v,0.0);
-  vec2 delta = mix(unpackStep(a.xy), unpackStep(b.xy), phase) * strength;
-  if (length(delta)<0.12 || max(a.a,b.a)<0.4) return;
-  bool source = (gl_VertexID % 2) == 1;
-  gl_PointSize = source ? 1.0 : 1.5;
-  vec2 p = q + (phase-0.5)*v;
-  if (!source) p -= delta*unit;
-  if (any(lessThan(min(p,1.0-p),vec2(0)))) return;
-  gl_Position = vec4(p.x-(source ? 0.0 : 1.0),2.0*p.y-1.0,0,1);
-  // 任意相位投影后通常不在 1/4 像素格点上。B 通道保存沿运动方向的舍入误差。
-  vec2 quantized = round(delta*4.0)*0.25;
-  float extra = length(delta)-length(quantized);
-  info = vec4(packStep(quantized),(128.0+extra*512.0)/255.0,1);
-}`
-
-export const projectFragment = header + `
-in vec4 info;
-out vec4 color;
-void main() { color = info; }`
-
 export const correction = packing + `
 #define CADENCE
-uniform sampler2D projection, backgroundA, backgroundB, ink;
+uniform sampler2D debtA, debtB, ink;
+uniform float strength;
 bool fixedInk(vec2 p) {
   ivec2 size = textureSize(later,0);
   ivec2 at = clamp(ivec2(p*vec2(size)),ivec2(0),size-1);
   uint row = uint(round(texelFetch(ink,at/4,0)[at.y%4]*255.0));
-  return ((row >> (2*(at.x%4))) & 3u) != 0u;
+  return ((row >> (2*(at.x%4))) & 3u) == 3u;
 }
+bool touchesInk(vec2 p) {
+  vec2 cells = p*vec2(textureSize(later,0))/(4.0*vec2(textureSize(ink,0)));
+  if (all(equal(textureLod(ink,cells,0.0),vec4(0)))) return false;
+  vec2 d = 0.499/vec2(textureSize(later,0));
+  vec2 e = vec2(d.x,-d.y);
+  return fixedInk(p-d) || fixedInk(p+d) || fixedInk(p-e) || fixedInk(p+e);
+}
+bool shifted = false;
+vec2 tracked = vec2(0);
+float impulse = 0.0;
 bool retime(inout vec2 p) {
-  vec2 at = p * vec2(0.5,1);
-  vec4 dest = textureLod(projection,at,0.0);
-  if (fixedInk(p)) {
+  vec4 scene = texelFetch(camera,ivec2(1,0),0);
+  if (scene.a > 0.95 || cut(scene,textureLod(region,vec2(0.5),15.0))) return false;
+  vec2 pan = decode(texelFetch(camera,ivec2(0),0))*unit;
+  vec4 first = textureLod(debtA,p-phase*pan,0.0);
+  vec2 a = unpackStep(first.xy);
+  vec4 field = textureLod(debtB,p+(1.0-phase)*pan,0.0);
+  vec2 b = unpackStep(field.xy);
+  vec2 delta = mix(a,b,phase)*strength;
+  float speed = unpackStep(field.zz).x;
+  tracked = pan + speed*b*unit/max(0.25,length(b));
+  impulse = smoothstep(0.2,1.0,length(b)-length(a))*smoothstep(0.5,1.5,speed);
+  if (length(delta)<0.01) return false;
+  // 每个端点只取自己的活动历史。相邻帧对在 t=1 和 t=0 应给出相同的采样位置。
+  if (first.a < 0.35 && phase < 1.0)
+    a *= smoothstep(0.13,0.35,max(first.a,textureLod(debtA,p+a*unit*strength,0.0).a));
+  if (field.a < 0.35 && phase > 0.0)
+    b *= smoothstep(0.13,0.35,max(field.a,textureLod(debtB,p+b*unit*strength,0.0).a));
+  vec2 src = p + mix(a,b,phase)*unit*strength;
+  shifted = true;
+  if (fixedInk(p) || ((phase <= 0.0 || phase >= 1.0) && touchesInk(src))) {
     color = mix(textureLod(earlier,p,0.0),textureLod(later,p,0.0),phase);
     return true;
   }
-  if (dest.a > 0.45) {
-    vec2 shift = unpackStep(dest.xy) / dest.a;
-    float extra = (dest.z*255.0-128.0)/(dest.a*512.0);
-    shift *= 1.0 + extra / max(0.25,length(shift));
-    vec2 src = p + shift*unit;
-    if (all(greaterThanEqual(min(src,1.0-src),vec2(0)))) {
-      vec4 origin = textureLod(projection,src*vec2(0.5,1)+vec2(0.5,0),0.0);
-      if (origin.a > 0.3 && length(unpackStep(origin.xy)/origin.a-shift) < 1.5) {
-        if (fixedInk(src)) return false;
-        p = src;
-        return false;
-      }
-    }
-  }
-  vec4 old = textureLod(projection,at+vec2(0.5,0),0.0);
-  if (old.a > 0.6 && dest.a < 0.25) {
-    vec4 a = textureLod(backgroundA,p,0.0);
-    vec4 b = textureLod(backgroundB,p,0.0);
-    vec4 fill = a.a > b.a ? a : b;
-    if (fill.a > 0.60) {
-      // 新近遮挡时原始高清背景还可访问。持画时只信局部平坦的短期记录。
-      vec3 real = textureLod(earlier,p,0.0).rgb;
-      vec3 bg = fill.rgb / fill.a;
-      color = vec4(distanceRGB(real-bg)<0.04 ? real : bg,1);
-      return true;
-    }
-  }
+  p = src;
   return false;
 }`

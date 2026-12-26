@@ -21,7 +21,7 @@ async function checkCadence(period, tracking) {
   // 非周期的色块整体每秒横移 120 像素。用像素真值同时检查原画点和补帧。
   const pixel = (x, y) => 32 + ((Math.imul(x + 173 * y, 2654435761) >>> 13) % 192)
   const result = new Uint8Array(48 * 4)
-  const stroke = new Uint8Array(18 * 4)
+  const stroke = new Uint8Array(13 * 18 * 4)
   const readX = tracking ? 300 : 216
   let serial = 0, checked = 0
   try {
@@ -57,14 +57,187 @@ async function checkCadence(period, tracking) {
       for (let i = 0; i < 48; i++) error += Math.abs(result[4*i] - pixel((readX+i-shift) >> 2, 25))
       if (gl.getError() || error > 48 * 3) throw Error('第 ' + tick + ' 帧平均灰度误差 ' + (error / 48))
       if (period === 2 && !tracking) {
-        gl.readPixels(168, height - 186, 1, 18, gl.RGBA, gl.UNSIGNED_BYTE, stroke)
-        if (stroke.some((v, i) => i % 4 === 0 && v < 180)) throw Error('第 ' + tick + ' 帧固定笔画变暗')
+        gl.readPixels(162, height - 186, 13, 18, gl.RGBA, gl.UNSIGNED_BYTE, stroke)
+        let extra = 0
+        for (let i = 0; i < stroke.length; i += 4) {
+          if ((i / 4) % 13 === 6) {
+            if (stroke[i] < 180) throw Error('第 ' + tick + ' 帧固定笔画变暗')
+          } else if (stroke[i] > 240) extra++
+        }
+        if (gl.getError() || extra > 3) throw Error('第 ' + tick + ' 帧固定笔画出现重影')
       }
       checked++
     }
     if (checked !== 25) throw Error('漏帧')
   } finally { renderer.dispose() }
 }
+
+function texture(width, height, blue = false) {
+  const bg = Object.assign(document.createElement('canvas'), { width, height })
+  const ctx = bg.getContext('2d')
+  let seed = 7
+  for (let y = 0; y < height; y += 4) for (let x = 0; x < width; x += 4) {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0
+    const a = blue ? 90 + seed % 140 : 24 + seed % 154
+    ctx.fillStyle = blue ? `rgb(${a},${a * 0.65 + 60},229)` : `rgb(${a},${a},${a})`
+    ctx.fillRect(x, y, 4, 4)
+  }
+  return bg
+}
+
+// 手指间有窄缝，旁边有一条不动的线。只查平移速度会漏掉轮廓被撕开或贴回背景的错误。
+async function checkHand(mode, textured = false, distance = 9) {
+  const width = 248, height = 152, scale = 4
+  const bg = textured ? texture(width, height, true) : null
+  const output = { width: width * scale, height: height * scale }
+  const src = Object.assign(document.createElement('canvas'), output)
+  const ctx = src.getContext('2d', { willReadFrequently: true })
+  const out = document.createElement('canvas')
+  const renderer = createFrameRenderer(out, output, { width, height }, mode)
+  const gl = out.getContext('webgl2')
+  const palm = new Path2D('M-12 56 L-10 27 Q-10 18 -17 10 L-29 -4 C-31 -10 -28 -12 -24 -10 L-13 -1 ' +
+    'L-21 -32 C-21 -37 -17 -39 -15 -35 L-6 -10 L-9 -41 C-9 -46 -4 -48 -2 -43 L2 -11 ' +
+    'L6 -40 C7 -44 12 -44 12 -39 L10 -10 L20 -29 C23 -33 27 -30 26 -27 L16 0 Q15 16 9 22 L14 56 Z')
+  const creases = new Path2D('M-13 -1 Q-2 1 -1 10 M-11 1 Q6 -3 12 2 M-4 19 Q6 21 8 17 M-8 27 L10 26')
+  function paint(step) {
+    ctx.setTransform(scale, 0, 0, scale, 0, 0)
+    ctx.fillStyle = '#c9d8ee'
+    ctx.fillRect(0, 0, width, height)
+    if (bg) {
+      ctx.imageSmoothingEnabled = false
+      ctx.drawImage(bg, 0, 0)
+    }
+    ctx.fillStyle = '#597fa5'
+    for (let k = 0; k < 12; k++) {
+      ctx.fillRect(k * 23, k % 3, 5, 11)
+      ctx.fillRect(width - k * 21 - 5, height - 10, 12, 9)
+      ctx.fillRect(6, k * 13, 8, 4)
+      ctx.fillRect(width - 19, k * 12, 13, 7)
+    }
+    ctx.fillStyle = ctx.strokeStyle = '#342932'
+    ctx.fillRect(144, 14, 0.75, 111)
+    ctx.translate(72 + step * distance, 68)
+    ctx.rotate((step - 4) * 0.045)
+    ctx.fillStyle = '#eeb47d'
+    ctx.fill(palm)
+    ctx.lineWidth = 1.55
+    ctx.stroke(palm)
+    ctx.lineWidth = 1.15
+    ctx.stroke(creases)
+  }
+
+  // 只看手和竖线。用蓝通道分离肤色和蓝色背景，轮廓长度会计入每个破洞和碎片。
+  const left = 26 * scale, top = 13 * scale, w = 122 * scale, h = output.height - 2 * top
+  const frame = new Uint8Array(w * h * 4)
+  function measure(data) {
+    let area = 0, sumX = 0, edges = 0, line = 0, stray = 0
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const at = 4 * (y * w + x) + 2
+      const inside = data[at] < 183
+      if (x + left >= 144 * scale) {
+        if (x + left < 144 * scale + 3 && data[at] < 100) line++
+        continue
+      }
+      if (inside) {
+        area++
+        sumX += x
+        if (x + left >= 137 * scale) stray++
+      }
+      if (x && inside !== (data[at - 4] < 183)) edges++
+      if (y && inside !== (data[at - 4 * w] < 183)) edges++
+    }
+    return { center: sumX / area, edges, area, line, stray }
+  }
+
+  try {
+    for (let i = 0; i <= 14; i++) {
+      if (i % 4 === 0) await new Promise(requestAnimationFrame)
+      paint(Math.floor(i / 3))
+      renderer.capture(src, i % 3, i > 0, 24)
+      if (i < 12) continue
+      for (const phase of [0.4, 0.5, 0.6, 1]) {
+        renderer.draw({ from: (i - 1) % 3, to: i % 3, phase })
+        gl.readPixels(left, top, w, h, gl.RGBA, gl.UNSIGNED_BYTE, frame)
+        const actual = measure(frame)
+        paint(mode === 'off' ? Math.min(4, 3 + phase + i - 12) : (i - 3 + phase) / 3)
+        const goal = measure(ctx.getImageData(left, top, w, h).data)
+        if (gl.getError() || Math.abs(actual.center - goal.center) > 1.5 * scale ||
+            Math.abs(actual.area / goal.area - 1) > 0.08 || Math.abs(actual.edges / goal.edges - 1) > (distance === 3 ? 0.04 : 0.08) ||
+            actual.line < goal.line * 0.98 || actual.stray > 6) {
+          throw Error(mode + ' 第 ' + i + ' 格，相位 ' + phase + '，实际 ' + JSON.stringify(actual) + '，期望 ' + JSON.stringify(goal))
+        }
+      }
+    }
+  } finally { renderer.dispose() }
+}
+
+// 用固定的斜笔、短竖和带描边的折笔覆盖运动纹理，不依赖系统字体。
+async function checkCaption(local, scale = 1) {
+  const size = { width: 384, height: 216 }
+  const canvas = () => Object.assign(document.createElement('canvas'), size)
+  const src = canvas(), bg = texture(size.width, size.height), out = canvas()
+  const ctx = src.getContext('2d', { willReadFrequently: true })
+  const renderer = createFrameRenderer(out, size, size, local ? 'strong' : 'auto')
+  const gl = out.getContext('webgl2')
+  const line = new Path2D('M181 143 L178 155 L169 168 M179 152 L190 168 M202 142 H223 V165 H202 Z M202 153 H223')
+  const w = 112 * scale, h = 40 * scale, left = 176 - w / 2, top = 156 - h / 2
+  function caption() {
+    ctx.save()
+    ctx.translate(left, top)
+    ctx.scale(scale, scale)
+    ctx.translate(-120, -136)
+    ctx.lineWidth = 8
+    ctx.strokeStyle = 'black'
+    ctx.stroke(line)
+    ctx.lineWidth = 4
+    ctx.fillStyle = ctx.strokeStyle = 'white'
+    ctx.stroke(line)
+    ctx.fillRect(127, 154, 1, 5)
+    for (let j = 0; j < 17; j++) ctx.fillRect(134 + j, 148 + j, 1, 1)
+    ctx.restore()
+  }
+  caption()
+  const mask = ctx.getImageData(left, top, w, h).data
+  const frame = new Uint8Array(mask.length)
+  try {
+    for (let i = 0; i < 15; i++) {
+      if (i % 4 === 0) await new Promise(requestAnimationFrame)
+      const x = local ? (scale === 1 ? 12 : 16) * Math.floor(i / 3) : 10 * Math.floor(i / 2)
+      ctx.drawImage(bg, 0, 0)
+      ctx.save()
+      if (local) {
+        ctx.beginPath()
+        ctx.rect(0, 108, size.width, 100)
+        ctx.clip()
+      }
+      ctx.drawImage(bg, x, 0)
+      ctx.drawImage(bg, x - size.width, 0)
+      ctx.restore()
+      caption()
+      renderer.capture(src, i % 3, i > 0, 24)
+      if (i < 12) continue
+      for (const phase of [0.4, 0.6, 1]) {
+        renderer.draw({ from: (i - 1) % 3, to: i % 3, phase })
+        gl.readPixels(left, size.height - top - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, frame)
+        let thin = 0, core = 0, outline = 0
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const k = (y * w + x) * 4
+          if (mask[k + 3] < 250) continue
+          const value = frame[((h - 1 - y) * w + x) * 4]
+          if (mask[k] > 250 && value < 205) {
+            if (x < 40 * scale) thin++
+            else core++
+          }
+          if (mask[k] < 5 && value > 54) outline++
+        }
+        if (gl.getError() || thin > scale || core > 12 * scale || outline > 16 * scale) {
+          throw Error('第 ' + i + ' 格，相位 ' + phase + '，短斜笔、字芯、描边缺损 ' + [thin, core, outline])
+        }
+      }
+    }
+  } finally { renderer.dispose() }
+}
+
 const button = document.querySelector('button')
 const log = document.querySelector('pre')
 button.onclick = async () => {
@@ -77,6 +250,21 @@ button.onclick = async () => {
       await checkCadence(period, tracking)
       log.textContent += '通过\n'
     }
+    for (const mode of ['off', 'auto', 'strong']) {
+      log.textContent += '挥手和静止线条（' + mode + '）…'
+      await checkHand(mode)
+      log.textContent += '通过\n'
+    }
+    for (const local of [false, true]) {
+      log.textContent += local ? '局部一拍三与描边笔画…' : '全屏一拍二与描边笔画…'
+      await checkCaption(local)
+      if (local) await checkCaption(true, 2) // 粗笔画会挡住局部运动检测点
+      log.textContent += '通过\n'
+    }
+    log.textContent += '复杂背景下挥手…'
+    await checkHand('auto', true, 3)
+    await checkHand('strong', true)
+    log.textContent += '通过\n'
   } catch (error) {
     log.textContent += error.message
     throw error

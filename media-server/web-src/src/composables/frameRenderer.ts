@@ -2,6 +2,7 @@ import { FRAME_SLOTS, type Sample } from './frameClock'
 import { createFrameGPU } from './frameGPU'
 import { createCadence } from './frameCadence'
 import { correction } from './frameCadenceShaders'
+import { assess, continuity, observe } from './frameContourShaders'
 import { align, blur, compose, estimate, globalMotion, guard, reduceFrame, selectPan, sweep, track } from './frameShaders'
 import { motionSize, type CadenceMode, type Size } from './videoEnhancement'
 
@@ -18,6 +19,7 @@ export function createFrameRenderer(canvas: HTMLCanvasElement, output: Size, ori
     // 此时可能还在显示上一对。共用搜索金字塔，仅保留最终结果。
     const pairs = Array.from({ length: cadence ? 2 : 1 }, () => ({
       from: -1, to: -1, rate: 0, camera: target(2, 1), region: target(256, 128, true), vectors: layer(2),
+      stableFlow: layer(6), observations: layer(2), quality: target(128, 64, 5),
     }))
     type Pair = typeof pairs[number]
     let write = 0, previous = -1
@@ -34,8 +36,11 @@ export function createFrameRenderer(canvas: HTMLCanvasElement, output: Size, ori
     const horizontal = target(86, 43)
     const search = program(sweep), rowMin = program(selectPan), pan = program(globalMotion)
     const match = program(track), fit = program(align), flow = program(estimate)
+    const measure = program(observe)
+    const stabilize = program(continuity), assessFit = program(assess)
     const inspect = program(guard), smooth = program(blur), present = program(compose())
     const retimed = cadence ? program(compose(correction)) : null
+    const strength = retimed?.loc('strength') ?? null
     check()
 
     // 同一对只缩小一次。总是先保住上次的后一张，另一张留给新帧。
@@ -141,6 +146,22 @@ export function createFrameRenderer(canvas: HTMLCanvasElement, output: Size, ori
       bind(2, field)
       triangle()
 
+      // 轮廓与配准证据只按输入帧对计算，多次刷新和切换输出帧率都可复用。
+      gl.useProgram(measure.p)
+      setTarget(pair.observations)
+      triangle()
+      gl.useProgram(stabilize.p)
+      bind(2, pair.observations.t)
+      setTarget(pair.stableFlow)
+      triangle()
+      gl.useProgram(assessFit.p)
+      bind(2, pair.stableFlow.t)
+      setTarget(pair.quality)
+      triangle()
+      setTarget()
+      bind(14, pair.quality.t)
+      gl.generateMipmap(gl.TEXTURE_2D)
+
       const radius = Math.max(analysis.width, analysis.height) * 0.033
       gl.useProgram(smooth.p)
       setTarget(horizontal)
@@ -159,8 +180,9 @@ export function createFrameRenderer(canvas: HTMLCanvasElement, output: Size, ori
       pair.to = to
       pair.rate = 0
       if (cadence && trackRate) {
+        bind(13, pair.observations.t)
         bind(5, field)
-        if (cadence.advance(from, to, a, b)) pair.rate = trackRate
+        if (cadence.advance(from, to, a, b, camera.t)) pair.rate = trackRate
       }
       if (firstPair) { check(); firstPair = false }
       return pair
@@ -210,10 +232,13 @@ export function createFrameRenderer(canvas: HTMLCanvasElement, output: Size, ori
         bind(5, pair.vectors.t)
         bind(6, pair.camera.t)
         bind(7, pair.region.t)
+        bind(12, pair.stableFlow.t)
+        bind(13, pair.observations.t)
+        bind(14, pair.quality.t)
         const shader = retimed && cached?.rate ? retimed : present
-        if (shader === retimed) cadence!.projectAt(sample, pair.rate)
         setTarget()
         gl.useProgram(shader.p)
+        if (cadence && shader === retimed) gl.uniform1f(strength, cadence.bindOffsets(sample, pair.rate))
         gl.uniform1f(shader.phase, phase)
         triangle()
         if (first || (shader === retimed && firstRetimed)) {
